@@ -36,7 +36,8 @@ JOB = {
     "export_id": EXPORT,
     "bound_to": "hala-prawe-skrzydlo/v1.0.4",
     "appliance_id": APPLIANCE,
-    "destination": EXPORT,
+    # As the platform hands it over: where the box rsynced the package (gpu-exchange#306).
+    "destination": f"annotation-drop@cctv-vps:{EXPORT}/",
     "station": "hala-prawe-skrzydlo",
     "version": "1.0.4",
     "collapse": "przygotowanie=przygotownaie",
@@ -169,6 +170,8 @@ def test_without_docker_nothing_is_claimed(box):
     ("field", "value"),
     [
         ("destination", "../x"),
+        ("destination", "annotation-drop@cctv-vps:../x/"),
+        ("destination", "annotation-drop@cctv-vps:11111111-1111-4111-8111-111111111111/"),
         ("destination", "11111111-1111-4111-8111-111111111111"),  # nie ten eksport
         ("appliance_id", "../../etc"),
         ("station", "Hala prawe"),
