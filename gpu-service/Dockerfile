@@ -93,8 +93,8 @@ RUN curl -fL "${ACTIVITY_MLP_URL}" -o /app/models/activity-mlp-v1.0.0.onnx \
 # rectangle the head was fitted on from it and refuses to run when the configured
 # zone is a different rectangle, and every client-facing total is printed with the
 # measured time ratio the card carries. A run without it produces nothing.
-ARG DINOV2_URL=https://github.com/KopalnieKrypto/cctv-gpu-engine/releases/download/dinov2-base-v2.0/dinov2-base.onnx
-ARG DINOV2_SHA256=e45c7f09e79c7ce62a15ef2029d781cd8d7c27e280de598b16dce03283d443e1
+ARG DINOV2_URL=https://github.com/KopalnieKrypto/cctv-gpu-engine/releases/download/dinov2-base-v3.0/dinov2-base.onnx
+ARG DINOV2_SHA256=cea712eb753e33b10bcdecd951a1e486a600f0fba262a50925a452130f3c2376
 ARG STATION_HEAD_URL=https://github.com/KopalnieKrypto/cctv-gpu-engine/releases/download/station-head-hala-prawe-v1-v3.0.0/station-head-hala-prawe-v1-v3.0.0.onnx
 ARG STATION_HEAD_SHA256=96f232199abb113a8e573481852a5ad47c1684264f74555088f9e3d13951a3ac
 ARG STATION_CARD_URL=https://github.com/KopalnieKrypto/cctv-gpu-engine/releases/download/station-head-hala-prawe-v1-v3.0.0/station-head-hala-prawe-v1-v3.0.0.card.json

@@ -98,9 +98,15 @@ def main() -> int:
         input_names=["pixel_values"],
         output_names=["cls"],
         # Batch varies: the embedder sends a batch of station crops per pass.
-        # The spatial dims are fixed - DINOv2's position embeddings are
-        # interpolated for a given size, and the head was fitted at this one.
-        dynamic_axes={"pixel_values": {0: "batch"}, "cls": {0: "batch"}},
+        # Height and width vary too (gpu-exchange#309): every station's rectangle
+        # gives its own tensor, and a head trained from a client's package
+        # (2192x1101 -> 1036 wide) met a graph frozen at hala-prawe-v1's 1078 and
+        # failed on its first frame. DINOv2 interpolates its position embeddings
+        # for the size it is fed, the same way the torch embedder in training does.
+        dynamic_axes={
+            "pixel_values": {0: "batch", 2: "height", 3: "width"},
+            "cls": {0: "batch"},
+        },
         opset_version=OPSET,
         # One file, or `setup-models.sh` cannot pin it. torch defaults to writing
         # the weights beside the graph as `<name>.onnx.data`, which would ship a
@@ -108,6 +114,22 @@ def main() -> int:
         # to it - exactly the substitution the pins exist to catch.
         external_data=False,
     )
+    # One graph for every station is only right if it gives the features training
+    # gives: checked against the torch model at this station's tensor and at a
+    # square one, before the file is pinned anywhere.
+    import numpy as np
+    import onnxruntime as ort
+
+    session = ort.InferenceSession(str(args.out), providers=["CPUExecutionProvider"])
+    rng = np.random.default_rng(0)
+    for h, w in ((height, width), (height, height)):
+        x = rng.standard_normal((1, 3, h, w)).astype(np.float32)
+        with torch.no_grad():
+            want = model(torch.from_numpy(x)).numpy()
+        drift = float(np.abs(session.run(None, {"pixel_values": x})[0] - want).max())
+        if drift > 1e-3:
+            sys.exit(f"the export gives other features than torch at {w}x{h}: max |d| {drift:.2e}")
+        print(f"matches torch at {w}x{h}: max |d| {drift:.1e}", file=sys.stderr)
     stray = args.out.with_suffix(".onnx.data")
     if stray.exists():
         sys.exit(
