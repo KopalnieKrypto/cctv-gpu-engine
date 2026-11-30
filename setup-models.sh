@@ -80,9 +80,9 @@ ACTIVITY_MLP_METADATA_URL="${ACTIVITY_MLP_METADATA_URL:-https://github.com/Kopal
 # 224x224 — the crop is what the model receives. Those are different numbers and
 # reading only the first is how this fixture's "518" arms came to be described as
 # seeing 518 pixels.
-DINOV2_TAG="${DINOV2_TAG:-dinov2-base-v2.0}"
+DINOV2_TAG="${DINOV2_TAG:-dinov2-base-v3.0}"
 DINOV2_FILE="${DINOV2_FILE:-dinov2-base.onnx}"
-DINOV2_SHA256="${DINOV2_SHA256:-e45c7f09e79c7ce62a15ef2029d781cd8d7c27e280de598b16dce03283d443e1}"
+DINOV2_SHA256="${DINOV2_SHA256:-cea712eb753e33b10bcdecd951a1e486a600f0fba262a50925a452130f3c2376}"
 DINOV2_URL="${DINOV2_URL:-https://github.com/KopalnieKrypto/cctv-gpu-engine/releases/download/${DINOV2_TAG}/${DINOV2_FILE}}"
 
 # The station-specific half of that classifier (issues #122/#123): a ~1 MB
