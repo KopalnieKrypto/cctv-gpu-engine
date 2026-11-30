@@ -8,9 +8,10 @@ sprawdza bramkę trafności, i dopiero na jej zgodę głowa idzie do R2 przez
 zgłaszany jako train-failed, żeby panel go pokazał zamiast wiecznego treningu.
 
 Konfiguracja z env unitu: ENGINE_DIR, ZONE_ANNOTATOR_DIR (wymagane), ENGINE_IMAGE,
-GPU_DEVICE. Kody wyjścia: 0 brak zlecenia albo zlecenie zakończone (opublikowane
-lub poniżej progu), 1 nieudane zlecenie albo odbiór, 2 zła konfiguracja (nic
-nie odebrano). Tylko biblioteka standardowa.
+GPU_DEVICE. Kody wyjścia: 0 brak zlecenia, poprzedni trening wciąż trwa albo
+zlecenie zakończone (opublikowane lub poniżej progu), 1 nieudane zlecenie albo
+odbiór, 2 zła konfiguracja lub docker niedostępny (nic nie odebrano). Tylko
+biblioteka standardowa.
 """
 
 from __future__ import annotations
@@ -43,7 +44,10 @@ from publish_station_head import (  # noqa: E402
 
 #: (argv, timeout s) -> (kod wyjścia, ogon stderr). Wstrzykiwane w testach.
 Run = Callable[[list[str], float], "tuple[int, str]"]
+#: argv -> stdout; dla ``docker ps``. Wstrzykiwane w testach.
+Query = Callable[[list[str]], str]
 
+CONTAINER = "station-head-train"
 DEFAULT_ENGINE_DIR = "/home/mvp/cctv-gpu-engine"
 DEFAULT_IMAGE = "ghcr.io/kopalniekrypto/cctv-gpu-engine/gpu-service:latest"
 CONTAINER_PYTHON = "/app/.venv/bin/python"
@@ -89,6 +93,10 @@ def _docker(argv: list[str], timeout: float) -> tuple[int, str]:
     return code, "".join(tail)
 
 
+def _query(argv: list[str]) -> str:
+    return subprocess.run(argv, capture_output=True, text=True, check=True, timeout=60).stdout
+
+
 def _collapse_ok(spec: object) -> bool:
     """Reguła ``evaluate_arms.parse_collapse_flag`` bez sys.exit: ``bucket=a,b``."""
     if not isinstance(spec, str):
@@ -97,8 +105,12 @@ def _collapse_ok(spec: object) -> bool:
     return bool(bucket.strip()) and any(m.strip() for m in members.split(","))
 
 
-def _package_dir(job: dict, drop_root: str) -> str:
-    """Katalog paczki pod DROP_ROOT; ``destination`` raportuje box klienta, więc nie ufamy mu."""
+def _package_dir(job: dict) -> str:
+    """Katalog paczki pod DROP_ROOT; ``destination`` raportuje box klienta, więc nie ufamy mu.
+
+    Na hoście go nie sprawdzamy: katalog boxa jest 0700 dla annotation-drop i czyta go
+    tylko docker; brak paczki kończy ``docker run --mount`` błędem w ogonie stderr.
+    """
     for field, rule in (
         ("appliance_id", _UUID),
         ("destination", _DESTINATION),
@@ -118,25 +130,18 @@ def _package_dir(job: dict, drop_root: str) -> str:
         raise JobFailed(
             f"destination {job['destination']} to nie katalog eksportu {job['export_id']}"
         )
-    package = f"{drop_root}/{job['appliance_id']}/{job['destination']}"
-    try:
-        resolved = Path(package).resolve(strict=True)
-        inside = resolved.is_dir() and resolved.is_relative_to(Path(drop_root).resolve())
-    except OSError as err:
-        raise JobFailed(f"paczka {package} niedostępna: {err}") from err
-    if not inside:
-        raise JobFailed(f"paczka {package} nie jest katalogiem pod {drop_root}")
-    return package
+    return f"{DROP_ROOT}/{job['appliance_id']}/{job['destination']}"
 
 
 def _train_argv(job: dict, package: str, out_dir: str, config: Mapping[str, str]) -> list[str]:
     """Komenda z 27.11 jako argv; paczka montowana pod własną ścieżką, bo karta zapisuje ``dir``."""
     return [
-        "docker", "run", "--rm", "--init",
+        "docker", "run", "--rm", "--init", "--name", CONTAINER,
         "--gpus", f"device={config['GPU_DEVICE']}",
         "-v", f"{config['ENGINE_DIR']}:/work",
         "-v", f"{config['ZONE_ANNOTATOR_DIR']}:/za:ro",
-        "-v", f"{package}:{package}:ro",
+        # --mount, nie -v: przy braku źródła błąd zamiast pustego katalogu założonego przez roota.
+        "--mount", f"type=bind,src={package},dst={package},readonly",
         "-w", "/work",
         "-e", "PYTHONPATH=/work:/za",
         "-e", "HF_HOME=/work/.hf-cache",
@@ -172,10 +177,9 @@ def _do_job(
     config: Mapping[str, str],
     http: Http,
     run: Run,
-    drop_root: str,
 ) -> None:
     export_id = job["export_id"]
-    package = _package_dir(job, drop_root)
+    package = _package_dir(job)
     # Kontener pisze jako root, więc starych plików nie usuniemy: każda próba w świeżym katalogu.
     out_dir = f"runs/panel/{export_id}/{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     _log(f"trenuję {job['station']} v{job['version']} z eksportu {export_id} do {out_dir}")
@@ -214,12 +218,21 @@ def run_once(
     env: Mapping[str, str],
     http: Http = _urllib_http,
     run: Run = _docker,
-    drop_root: str = DROP_ROOT,
+    query: Query = _query,
 ) -> int:
     """Jeden przebieg: odbiór, walidacja, trening, karta, publikacja. Zwraca kod wyjścia."""
     if not env.get("ZONE_ANNOTATOR_DIR"):
         _log("brak ZONE_ANNOTATOR_DIR w środowisku unitu; nic nie odbieram")
         return 2
+    # Kontener po SIGKILL runnera liczy dalej; drugi trening na tym samym GPU nie startuje.
+    try:
+        busy = query(["docker", "ps", "-a", "--filter", f"name=^{CONTAINER}$", "-q"]).strip()
+    except (OSError, subprocess.SubprocessError) as err:
+        _log(f"docker niedostępny, nic nie odbieram: {err}")
+        return 2
+    if busy:
+        _log(f"kontener {CONTAINER} ({busy}) jeszcze istnieje; nic nie odbieram")
+        return 0
     config = {
         "ENGINE_DIR": env.get("ENGINE_DIR") or DEFAULT_ENGINE_DIR,
         "ZONE_ANNOTATOR_DIR": env["ZONE_ANNOTATOR_DIR"],
@@ -258,7 +271,6 @@ def run_once(
             config=config,
             http=http,
             run=run,
-            drop_root=drop_root,
         )
         return 0
     except Exception as err:

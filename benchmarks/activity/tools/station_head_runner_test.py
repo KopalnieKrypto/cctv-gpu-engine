@@ -2,12 +2,14 @@
 
 Co kodują te testy:
 
-* **Wejście**: odpowiedź platformy na claim, paczka pod DROP_ROOT, env unitu,
-  wstrzyknięte HTTP i uruchamianie dockera.
+* **Wejście**: odpowiedź platformy na claim, env unitu, wstrzyknięte HTTP,
+  ``docker ps`` i uruchamianie dockera. Paczki na hoście nie ma i nie trzeba:
+  czyta ją tylko docker.
 * **Wyjście**: argv ``docker run``, karta zgłoszona na ``trained``, publikacja
   tylko na ``publish: true``, ``train-failed`` przy każdym błędzie po claim.
 * **Granice**: pola zlecenia od boxa klienta (walidowane przed dockerem), brak
-  konfiguracji (bez claim), docker kończący się błędem.
+  konfiguracji i żywy kontener poprzedniego treningu (bez claim), docker
+  kończący się błędem.
 * **Bez testu tutaj**: sam trening (``train_station_head.py``), prawdziwy docker
   i limit czasu, bramka trafności po stronie platformy.
 """
@@ -100,24 +102,26 @@ def _upload_urls() -> dict:
 
 @pytest.fixture
 def box(tmp_path):
-    """Stan cctv-vps: plik agenta, checkout silnika i paczka w zrzucie."""
+    """Stan cctv-vps: plik agenta i checkout silnika."""
     state = tmp_path / "state.json"
     state.write_text(json.dumps({"agentToken": "agt_secret"}), encoding="utf-8")
-    (tmp_path / "drop" / APPLIANCE / EXPORT).mkdir(parents=True)
     env = {"ENGINE_DIR": str(tmp_path / "engine"), "ZONE_ANNOTATOR_DIR": "/home/mvp/za"}
     return tmp_path, state, env
 
 
-def _run(box, http, docker):
-    tmp_path, state, env = box
-    return runner.run_once(
-        platform_url=PLATFORM,
-        state_file=state,
-        env=env,
-        http=http,
-        run=docker,
-        drop_root=str(tmp_path / "drop"),
+def _run(box, http, docker, ps: str = ""):
+    _, state, env = box
+    queries: list[list[str]] = []
+
+    def query(argv):
+        queries.append(argv)
+        return ps
+
+    code = runner.run_once(
+        platform_url=PLATFORM, state_file=state, env=env, http=http, run=docker, query=query
     )
+    assert queries in ([], [["docker", "ps", "-a", "--filter", "name=^station-head-train$", "-q"]])
+    return code
 
 
 def test_nothing_queued_is_a_quiet_success(box):
@@ -138,6 +142,27 @@ def test_without_zone_annotator_dir_nothing_is_claimed(box):
 
     assert _run(box, http, docker) == 2
     assert http.calls == [] and docker.argvs == []
+
+
+def test_a_previous_training_container_still_there_means_nothing_is_claimed(box):
+    # Po SIGKILL runnera kontener liczy dalej albo czeka na --rm: drugi nie startuje.
+    http, docker = FakeHttp({CLAIM: (200, JOB)}), FakeDocker(box[0] / "engine")
+
+    assert _run(box, http, docker, ps="3f2a9c1b7d4e\n") == 0
+    assert http.calls == [] and docker.argvs == []
+
+
+def test_without_docker_nothing_is_claimed(box):
+    _, state, env = box
+    http = FakeHttp({CLAIM: (200, JOB)})
+
+    def no_docker(argv):
+        raise FileNotFoundError("docker")
+
+    code = runner.run_once(
+        platform_url=PLATFORM, state_file=state, env=env, http=http, query=no_docker
+    )
+    assert code == 2 and http.calls == []
 
 
 @pytest.mark.parametrize(
@@ -163,14 +188,18 @@ def test_a_bad_field_from_the_box_fails_the_job_before_docker(box, field, value)
     assert field in http.body(f"{HEADS}/train-failed")["error"]
 
 
-def test_a_package_missing_from_the_drop_fails_the_job_before_docker(box):
-    (box[0] / "drop" / APPLIANCE / EXPORT).rmdir()
-    http, docker = FakeHttp({CLAIM: (200, JOB)}), FakeDocker(box[0] / "engine")
+def test_a_package_missing_from_the_drop_is_reported_from_dockers_refusal(box):
+    missing = (
+        'docker: Error response from daemon: invalid mount config for type "bind": '
+        f"bind source path does not exist: /srv/annotation-drop/{APPLIANCE}/{EXPORT}\n"
+    )
+    http = FakeHttp({CLAIM: (200, JOB)})
+    docker = FakeDocker(box[0] / "engine", code=125, stderr=missing)
 
     assert _run(box, http, docker) == 1
 
-    assert docker.argvs == []
-    assert "niedostępna" in http.body(f"{HEADS}/train-failed")["error"]
+    assert len(docker.argvs) == 1
+    assert http.body(f"{HEADS}/train-failed")["error"].endswith(missing)
 
 
 def test_below_the_gate_reports_the_card_and_publishes_nothing(box):
@@ -209,9 +238,9 @@ def test_over_the_gate_publishes_the_trained_head_with_its_card(box):
     assert http.body(f"{HEADS}/complete") == http.body(f"{HEADS}/trained")
 
     [argv] = docker.argvs
-    package = f"{box[0] / 'drop'}/{APPLIANCE}/{EXPORT}"
-    assert argv[:4] == ["docker", "run", "--rm", "--init"]
-    assert f"{package}:{package}:ro" in argv
+    package = f"/srv/annotation-drop/{APPLIANCE}/{EXPORT}"
+    assert argv[:6] == ["docker", "run", "--rm", "--init", "--name", "station-head-train"]
+    assert argv[argv.index("--mount") + 1] == f"type=bind,src={package},dst={package},readonly"
     assert "/home/mvp/za:/za:ro" in argv
     assert argv[argv.index("--package") + 1] == package
     assert argv[argv.index("--station") + 1] == "hala-prawe-skrzydlo"
