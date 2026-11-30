@@ -56,6 +56,8 @@ ERROR_MAX = 2000
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _DESTINATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# Box raportuje cel rsync, `annotation-drop@cctv-vps:<katalog>/`; katalog to część po dwukropku.
+_RSYNC_TARGET = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:(?P<dir>[^/]+)/?")
 _STATION = re.compile(r"[a-z0-9][a-z0-9-]*")
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
 
@@ -111,6 +113,10 @@ def _package_dir(job: dict) -> str:
     Na hoście go nie sprawdzamy: katalog boxa jest 0700 dla annotation-drop i czyta go
     tylko docker; brak paczki kończy ``docker run --mount`` błędem w ogonie stderr.
     """
+    reported = job.get("destination")
+    target = _RSYNC_TARGET.fullmatch(reported) if isinstance(reported, str) else None
+    if target:
+        job = {**job, "destination": target["dir"]}
     for field, rule in (
         ("appliance_id", _UUID),
         ("destination", _DESTINATION),
