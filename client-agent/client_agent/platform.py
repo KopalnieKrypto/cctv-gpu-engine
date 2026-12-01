@@ -551,6 +551,7 @@ class PlatformClient:
         | AnnotationSplitClaim
         | AnnotationRegisterRunClaim
         | AnnotationDeleteProjectClaim
+        | AnnotationDeleteWindowClaim
         | None
     ):
         """GET ``/appliance/annotation/next`` — claim the oldest window to glue
@@ -801,6 +802,16 @@ class AnnotationDeleteProjectClaim:
 
 
 @dataclass(frozen=True)
+class AnnotationDeleteWindowClaim:
+    """A window an admin deleted in the panel: zone-annotator removes it from the
+    project when nobody answered it and no fold held it, and says why otherwise."""
+
+    job_id: str
+    project_id: str
+    window_id: str
+
+
+@dataclass(frozen=True)
 class AnnotationSplitClaim:
     """Folds for a zone-annotator project's windows (gpu-exchange#308): fold name
     → window ids. ``by`` and ``reason`` are for an amendment after a registered run."""
@@ -831,6 +842,7 @@ def _annotation_claim(
     | AnnotationSplitClaim
     | AnnotationRegisterRunClaim
     | AnnotationDeleteProjectClaim
+    | AnnotationDeleteWindowClaim
 ):
     """One claim from ``/appliance/annotation/next``, its ids checked; ValueError otherwise."""
     kind = data.get("kind")
@@ -839,6 +851,12 @@ def _annotation_claim(
             job_id=_uuid(data["job_id"]),
             project_id=_uuid(data["project_id"]),
             export_ids=[_uuid(e) for e in data["export_ids"]],
+        )
+    if kind == "delete_window":
+        return AnnotationDeleteWindowClaim(
+            job_id=_uuid(data["job_id"]),
+            project_id=_uuid(data["project_id"]),
+            window_id=_uuid(data["window_id"]),
         )
     if kind == "register_run":
         return AnnotationRegisterRunClaim(

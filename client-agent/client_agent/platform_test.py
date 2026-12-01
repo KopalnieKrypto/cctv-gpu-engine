@@ -1618,6 +1618,7 @@ WINDOW_BODY = {
         {"job_id": JOB, "kind": "export", "project_id": PROJECT},
         {"job_id": JOB, "kind": "delete_project", "project_id": PROJECT, "export_ids": [".."]},
         {"job_id": JOB, "kind": "delete_project", "project_id": PROJECT, "export_ids": EXPORT},
+        {"job_id": JOB, "kind": "delete_window", "project_id": PROJECT, "window_id": ".."},
         ["not", "a", "claim"],
     ],
 )
@@ -1646,6 +1647,16 @@ def test_claim_next_annotation_job_reads_a_project_to_delete_with_its_exports() 
 
     assert _claimed(body) == AnnotationDeleteProjectClaim(
         job_id=JOB, project_id=PROJECT, export_ids=[EXPORT]
+    )
+
+
+def test_claim_next_annotation_job_reads_a_window_to_delete() -> None:
+    from client_agent.platform import AnnotationDeleteWindowClaim
+
+    body = {"job_id": JOB, "kind": "delete_window", "project_id": PROJECT, "window_id": EXPORT}
+
+    assert _claimed(body) == AnnotationDeleteWindowClaim(
+        job_id=JOB, project_id=PROJECT, window_id=EXPORT
     )
 
 
