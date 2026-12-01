@@ -54,6 +54,7 @@ from client_agent.discovery import scrub_url_credentials
 from client_agent.ffmpeg_trim import trim_and_concat
 from client_agent.platform import (
     AnnotationDeleteProjectClaim,
+    AnnotationDeleteWindowClaim,
     AnnotationExportClaim,
     AnnotationJobClaim,
     AnnotationRegisterRunClaim,
@@ -112,6 +113,7 @@ class _PlatformLike(Protocol):
         | AnnotationSplitClaim
         | AnnotationRegisterRunClaim
         | AnnotationDeleteProjectClaim
+        | AnnotationDeleteWindowClaim
         | None
     ): ...
     def report_annotation_delete(
@@ -223,6 +225,9 @@ class AnnotationPoller:
             return True
         if isinstance(claim, AnnotationDeleteProjectClaim):
             self._delete_project(claim)
+            return True
+        if isinstance(claim, AnnotationDeleteWindowClaim):
+            self._delete_window(claim)
             return True
 
         project_dir = self._projects_dir / claim.project_id
@@ -414,6 +419,22 @@ class AnnotationPoller:
         except OSError as exc:
             self._report("delete", claim.job_id, status="failed", error=str(exc)[-2000:])
             return
+        self._report("delete", claim.job_id, status="deleted")
+
+    def _delete_window(self, claim: AnnotationDeleteWindowClaim) -> None:
+        """One window an admin deleted: zone-annotator takes it out of the project, or
+        refuses with its reason (an answer, a fold that held it). A glued file left goes."""
+        removed = self._zone_annotator(
+            "remove_clip",
+            str(self._projects_dir / claim.project_id),
+            f"{claim.window_id}.mp4",
+        )
+        if removed.returncode != 0:
+            self._report(
+                "delete", claim.job_id, status="failed", error=_said(removed, "remove_clip")
+            )
+            return
+        (self._windows_dir / claim.project_id / f"{claim.window_id}.mp4").unlink(missing_ok=True)
         self._report("delete", claim.job_id, status="deleted")
 
     def _report(self, kind: str, job_id: str, **body: object) -> None:

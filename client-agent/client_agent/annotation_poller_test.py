@@ -34,6 +34,7 @@ from client_agent.annotation_poller import AnnotationPoller
 from client_agent.buffer import BufferChunk
 from client_agent.platform import (
     AnnotationDeleteProjectClaim,
+    AnnotationDeleteWindowClaim,
     AnnotationExportClaim,
     AnnotationJobClaim,
     AnnotationRegisterRunClaim,
@@ -469,6 +470,8 @@ class Tools:
     export_err: str = ""
     check_code: int = 0
     check_out: str = ""
+    remove_code: int = 0
+    remove_err: str = ""
     #: One exit code per rsync call, 0 once they run out.
     rsync_codes: list[int] = field(default_factory=list)
     samples: int = 3
@@ -485,6 +488,8 @@ class Tools:
             return subprocess.CompletedProcess(cmd, self.export_code, "", self.export_err)
         if "zone_annotator.check_export" in cmd:
             return subprocess.CompletedProcess(cmd, self.check_code, self.check_out, "")
+        if "zone_annotator.remove_clip" in cmd:
+            return subprocess.CompletedProcess(cmd, self.remove_code, "", self.remove_err)
         if "rsync" in cmd:
             code = self.rsync_codes.pop(0) if self.rsync_codes else 0
             return subprocess.CompletedProcess(cmd, code, "", UNREACHABLE if code else "")
@@ -1023,6 +1028,40 @@ def a_delete_claim() -> AnnotationDeleteProjectClaim:
     return AnnotationDeleteProjectClaim(
         job_id="job-6", project_id="project-1", export_ids=["export-1"]
     )
+
+
+def a_window_delete_claim() -> AnnotationDeleteWindowClaim:
+    return AnnotationDeleteWindowClaim(job_id="job-7", project_id="project-1", window_id="w-2")
+
+
+def test_a_deleted_window_is_removed_by_zone_annotator_and_reported(tmp_path):
+    glued = tmp_path / "windows" / "project-1" / "w-2.mp4"
+    glued.parent.mkdir(parents=True)
+    glued.write_bytes(b"left over")
+    platform = FakePlatform(claims=[a_window_delete_claim()])
+    tools = Tools()
+    poller = a_poller(tmp_path, platform=platform, buffer=FakeBuffer(), runner=tools)
+
+    assert poller.run_once() is True
+
+    [remove] = tools.named("zone_annotator.remove_clip")
+    assert remove[-2:] == [str(tmp_path / "projects" / "project-1"), "w-2.mp4"]
+    assert not glued.exists()
+    assert platform.reports[-1] == {"job_id": "job-7", "status": "deleted"}
+
+
+def test_a_window_zone_annotator_keeps_is_reported_failed_in_its_words(tmp_path):
+    platform = FakePlatform(claims=[a_window_delete_claim()])
+    tools = Tools(remove_code=1, remove_err="remove failed: w-2.mp4 has 3 answer(s).")
+    poller = a_poller(tmp_path, platform=platform, buffer=FakeBuffer(), runner=tools)
+
+    poller.run_once()
+
+    assert platform.reports[-1] == {
+        "job_id": "job-7",
+        "status": "failed",
+        "error": "remove failed: w-2.mp4 has 3 answer(s).",
+    }
 
 
 def test_a_deleted_project_leaves_nothing_of_it_on_the_box_and_nothing_else_goes(tmp_path):
