@@ -520,6 +520,7 @@ def test_an_export_is_exported_checked_and_sent_to_cctv_vps(tmp_path):
         str(package),
         "--bound-to",
         "hala/v1.0.0",
+        "--leave-out-unassigned",
     ]
     [check] = tools.named("zone_annotator.check_export")
     assert check[-1] == str(package)
