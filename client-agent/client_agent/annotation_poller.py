@@ -505,6 +505,8 @@ class AnnotationPoller:
             str(package),
             "--bound-to",
             claim.bound_to,
+            # Training refuses a window no fold of the split measures; such a window stays here.
+            "--leave-out-unassigned",
         )
         if exported.returncode != 0:
             shutil.rmtree(package, ignore_errors=True)
