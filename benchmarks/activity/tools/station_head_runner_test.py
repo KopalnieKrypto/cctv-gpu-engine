@@ -177,7 +177,8 @@ def test_without_docker_nothing_is_claimed(box):
         ("station", "Hala prawe"),
         ("version", "1.0"),
         ("collapse", "=przygotownaie"),
-        ("collapse", None),
+        ("collapse", ""),
+        ("collapse", ["przygotowanie=przygotownaie"]),
     ],
 )
 def test_a_bad_field_from_the_box_fails_the_job_before_docker(box, field, value):
@@ -251,6 +252,23 @@ def test_over_the_gate_publishes_the_trained_head_with_its_card(box):
     assert "--collapse=przygotowanie=przygotownaie" in argv
     assert argv[argv.index("--out-dir") + 1].startswith(f"runs/panel/{EXPORT}/")
     assert runner.DEFAULT_IMAGE in argv and "device=0" in argv
+
+
+@pytest.mark.parametrize(
+    "job",
+    [{**JOB, "collapse": None}, {k: v for k, v in JOB.items() if k != "collapse"}],
+    ids=["null", "missing"],
+)
+def test_a_job_without_a_group_trains_without_collapse(box, job):
+    # Klient klika jedno „Trenuj” bez wyboru grupy (02.12.2026): platforma wysyła null.
+    http = FakeHttp({CLAIM: (200, job), f"{HEADS}/trained": (200, {"publish": False})})
+    docker = FakeDocker(box[0] / "engine")
+
+    assert _run(box, http, docker) == 0
+
+    [argv] = docker.argvs
+    assert not any(a.startswith("--collapse") for a in argv)
+    assert argv[argv.index("--station") + 1] == "hala-prawe-skrzydlo"
 
 
 def test_docker_failing_reports_the_tail_of_its_stderr(box):

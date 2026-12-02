@@ -73,17 +73,25 @@ def a_file(train, n_class: int, path: Path) -> dict:
     }
 
 
-def train(tmp_path: Path, package: Path = PACKAGE, *, check=SOUND, embed=mean_colour) -> Path:
+def train(
+    tmp_path: Path,
+    package: Path = PACKAGE,
+    *,
+    check=SOUND,
+    embed=mean_colour,
+    collapse: str | None = "pozostale=postoj",
+    fit_predict=nearest_centroid,
+) -> Path:
     return sp.train_package(
         package,
         station="hala-test",
         version="0.1.0",
-        collapse="pozostale=postoj",
+        collapse=collapse,
         zone=None,
         out_dir=tmp_path / "models",
         check_cmd=check,
         embed=embed,
-        fit_predict=nearest_centroid,
+        fit_predict=fit_predict,
         fit_export=a_file,
     )
 
@@ -117,6 +125,59 @@ def test_a_two_fold_package_trains_into_a_card_the_pipeline_loads(tmp_path):
     assert card["training_material"]["package"]["bound_to"] == "station-head-test/v1"
     # Where it was read from: publish_station_head.py checks it is the export's drop.
     assert card["training_material"]["package"]["dir"] == str(PACKAGE.resolve())
+
+
+def test_without_collapse_the_head_emits_the_packages_labels_and_nothing_is_compared(tmp_path):
+    # Decision 02.12.2026: the client presses "Trenuj" without picking a group.
+    fits: list[int] = []
+
+    def counting(train_clips, tests, n_class):
+        fits.append(n_class)
+        return nearest_centroid(train_clips, tests, n_class)
+
+    card_path = train(tmp_path, collapse=None, fit_predict=counting)
+
+    card = json.loads(card_path.read_text(encoding="utf-8"))
+    vocab = card["vocabulary"]
+    labels = ["spawanie", "postoj", "nierozpoznane"]
+    assert vocab["model_outputs"] == vocab["delivered_classes"] == labels
+    assert vocab["trained_as"] == card["artifact"]["trained_as"] == "direct"
+    assert vocab["comparison"] is None
+    assert (vocab["bucket"], vocab["bucket_contains"]) == (None, [])
+    assert fits == [3, 3]  # one fit per fold, no second vocabulary
+    loaded = StationCard.load(card_path)
+    assert [loaded.deliver(c) for c in labels] == labels
+    for c in labels:
+        figures = card["accuracy"]["union"][c]
+        assert figures["support"] > 0 and None not in figures.values(), (c, figures)
+    assert sorted(card["accuracy"]["per_window"]) == ["W1.mp4", "W2.mp4"]
+    assert card["training_material"]["package"]["bound_to"] == "station-head-test/v1"
+
+
+@pytest.mark.parametrize(
+    ("extra", "collapse"), [([], None), (["--collapse=pozostale=postoj"], "pozostale=postoj")]
+)
+def test_package_mode_takes_collapse_as_optional(monkeypatch, extra, collapse):
+    import train_station_head as tsh
+
+    seen = []
+    monkeypatch.setattr(tsh, "_from_package", lambda args: seen.append(args.collapse) or 0)
+    base = ["train_station_head.py", "--package", "p", "--station", "s"]
+    monkeypatch.setattr(sys, "argv", [*base, "--version", "1.0.0", "--out-dir", "o", *extra])
+
+    assert tsh.main() == 0
+    assert seen == [collapse]
+
+
+def test_package_mode_still_needs_a_station(monkeypatch, capsys):
+    import train_station_head as tsh
+
+    argv = ["train_station_head.py", "--package", "p", "--version", "1.0.0", "--out-dir", "o"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit):
+        tsh.main()
+    assert "--package needs --station" in capsys.readouterr().err
 
 
 def test_the_cards_geometry_is_the_packages_and_the_golden_rule(tmp_path):

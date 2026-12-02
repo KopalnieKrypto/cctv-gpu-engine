@@ -126,9 +126,10 @@ def _package_dir(job: dict) -> str:
         value = job.get(field)
         if not isinstance(value, str) or not rule.fullmatch(value) or ".." in value:
             raise JobFailed(f"niepoprawne pole {field} w zleceniu: {value!r}")
-    if not _collapse_ok(job.get("collapse")):
+    # Brak klucza albo null: klient nie wybrał grupy, trening idzie na etykietach boxa.
+    if job.get("collapse") is not None and not _collapse_ok(job["collapse"]):
         raise JobFailed(
-            f"niepoprawne collapse w zleceniu, oczekiwane bucket=a,b: {job.get('collapse')!r}"
+            f"niepoprawne collapse w zleceniu, oczekiwane bucket=a,b albo null: {job['collapse']!r}"
         )
     if job["destination"] != job["export_id"]:
         # Publikacja przyjmuje tylko kartę z DROP_ROOT/<appliance>/<export>; inny katalog
@@ -158,7 +159,7 @@ def _train_argv(job: dict, package: str, out_dir: str, config: Mapping[str, str]
         "--package", package,
         "--station", job["station"],
         # Postać z "=", bo wartość pochodzi z platformy i argparse nie może jej wziąć za opcję.
-        f"--collapse={job['collapse']}",
+        *([f"--collapse={job['collapse']}"] if job.get("collapse") is not None else []),
         "--zone-annotator-python", CONTAINER_PYTHON,
         "--version", job["version"],
         "--out-dir", out_dir,
