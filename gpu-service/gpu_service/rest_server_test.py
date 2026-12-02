@@ -17,6 +17,8 @@ from gpu_service.rest_api import Readiness, TaskRegistry, create_app
 from gpu_service.rest_server import _warm_up_pipeline, make_dispatcher
 from pipeline.zones import ZoneConfig
 
+TOKEN = "t" * 64
+
 
 class TestWarmPipeline:
     def test_forwards_server_loaded_zones_to_json_pipeline(self, mocker) -> None:
@@ -167,11 +169,12 @@ class TestRestZonesIntegration:
             pipeline=pipeline,
             executor=executor,
         )
-        app = create_app(readiness=readiness, registry=registry, dispatch=dispatch)
+        app = create_app(readiness=readiness, registry=registry, dispatch=dispatch, token=TOKEN)
         task_id = "11111111-2222-3333-4444-555555555555"
 
         response = app.test_client().post(
             "/analyze",
+            headers={"Authorization": f"Bearer {TOKEN}"},
             json={
                 "task_id": task_id,
                 "input_presigned_urls": ["https://r2.example.com/chunk.mp4"],
@@ -185,6 +188,48 @@ class TestRestZonesIntegration:
         assert response.status_code == 202
         assert registry.get(task_id) == {"state": "completed"}
         assert observed_zone_ids == [["bending-1"]]
+
+    @pytest.mark.parametrize(
+        ("task_id", "url_segment"),
+        [("../escaped", "..%2Fescaped"), ("{abs}", "{abs}")],
+    )
+    def test_escaping_task_id_is_rejected_before_any_directory_is_made(
+        self, tmp_path, task_id, url_segment
+    ) -> None:
+        # Audit lead 16: workdir_root / task_id used to mkdir outside WORKDIR.
+        task_id = task_id.replace("{abs}", str(tmp_path / "abs-escape"))
+        url_segment = url_segment.replace("{abs}", str(tmp_path / "abs-escape")).replace("/", "%2F")
+        registry = TaskRegistry()
+        readiness = Readiness()
+        readiness.mark_ready()
+        executor = MagicMock()
+        dispatch = make_dispatcher(
+            registry=registry,
+            workdir_root=tmp_path / "root",
+            http=MagicMock(),
+            concat=MagicMock(),
+            pipeline=MagicMock(),
+            executor=executor,
+        )
+        app = create_app(readiness=readiness, registry=registry, dispatch=dispatch, token=TOKEN)
+
+        response = app.test_client().post(
+            "/analyze",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            json={
+                "task_id": task_id,
+                "input_presigned_urls": ["https://example.invalid/a.mp4"],
+                "result_presigned_url": (
+                    f"https://example.invalid/b/tenants/t1/results/{url_segment}/result.json"
+                ),
+            },
+        )
+
+        assert response.status_code == 400
+        assert not (tmp_path / "escaped").exists()
+        assert not (tmp_path / "abs-escape").exists()
+        assert not (tmp_path / "root").exists()
+        executor.submit.assert_not_called()
 
 
 class TestMainServing:
@@ -202,6 +247,7 @@ class TestMainServing:
         monkeypatch.setenv("WORKDIR", str(tmp_path))
         monkeypatch.setenv("CLASSIFIER", "vlm")
         monkeypatch.setenv("VRAM_BUDGET_MB", "4096")
+        monkeypatch.setenv("REST_TOKEN", TOKEN)
         mocker.patch("gpu_service.rest_server.preflight_or_exit")
         mocker.patch("gpu_service.rest_server._warm_up_pipeline")
         mocker.patch("gpu_service.rest_server.signal.signal")
@@ -211,6 +257,37 @@ class TestMainServing:
         mocker.patch("gpu_service.rest_server.ThreadPoolExecutor")
         fake_serve = mocker.patch("gpu_service.rest_server.serve")
         return fake_app, fake_serve
+
+    def test_main_hands_rest_token_to_the_app_and_drops_it_from_env(
+        self, mocker, tmp_path, monkeypatch
+    ):
+        import os
+
+        from gpu_service import rest_server
+
+        self._stub_heavy_deps(mocker, tmp_path, monkeypatch)
+
+        rest_server.main()
+
+        assert rest_server.create_app.call_args.kwargs["token"] == TOKEN
+        # ffmpeg and other children must not inherit it.
+        assert "REST_TOKEN" not in os.environ
+
+    @pytest.mark.parametrize("token", [None, "", "x" * 31])
+    def test_main_refuses_to_start_without_a_long_enough_token(
+        self, mocker, tmp_path, monkeypatch, token
+    ):
+        from gpu_service import rest_server
+
+        _fake_app, fake_serve = self._stub_heavy_deps(mocker, tmp_path, monkeypatch)
+        if token is None:
+            monkeypatch.delenv("REST_TOKEN")
+        else:
+            monkeypatch.setenv("REST_TOKEN", token)
+
+        assert rest_server.main() != 0
+        rest_server._warm_up_pipeline.assert_not_called()
+        fake_serve.assert_not_called()
 
     def test_main_serves_via_waitress(self, mocker, tmp_path, monkeypatch):
         from gpu_service.rest_server import main
@@ -277,6 +354,7 @@ class TestMainPreflight:
     def _stub_heavy_deps(self, mocker, tmp_path, monkeypatch):
         monkeypatch.setenv("WORKDIR", str(tmp_path))
         monkeypatch.setenv("CLASSIFIER", "vlm")
+        monkeypatch.setenv("REST_TOKEN", TOKEN)
         # Stub everything that would otherwise touch GPU / network / signals /
         # bind a port. waitress.serve is stubbed so main() returns instead of
         # blocking in the WSGI loop (issue #63).

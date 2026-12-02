@@ -6,6 +6,9 @@ Three routes on :5003:
 * ``GET  /healthz``    readiness gate (model + CUDA loaded)
 * ``GET  /status/:id`` task state machine — no result payload, by design
 
+Every route but ``/healthz`` requires ``Authorization: Bearer <REST_TOKEN>``,
+a per-container secret the gpu-agent generates at ``docker run`` (#269).
+
 The HTTP layer is intentionally thin: collaborators (readiness probe, task
 registry, dispatcher) are injected so the suite runs on macOS without
 ffmpeg/CUDA/boto3.
@@ -13,6 +16,8 @@ ffmpeg/CUDA/boto3.
 
 from __future__ import annotations
 
+import hmac
+import re
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -23,6 +28,10 @@ from gpu_service.tenant_url import TenantPrefixError, extract_tenant_id
 
 Payload = dict[str, Any]
 Dispatcher = Callable[[Payload], None]
+
+MIN_TOKEN_LENGTH = 32
+# task_id becomes a directory under WORKDIR and a path in the ffmpeg concat list.
+_TASK_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
 class Readiness:
@@ -149,8 +158,8 @@ def _validate_analyze_payload(body: Any) -> Payload:
         raise _ValidationError("body must be a JSON object")
 
     task_id = body.get("task_id")
-    if not isinstance(task_id, str) or not task_id:
-        raise _ValidationError("task_id must be a non-empty string")
+    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+        raise _ValidationError("task_id must be a UUID")
 
     urls = body.get("input_presigned_urls")
     if not isinstance(urls, list) or not urls:
@@ -179,11 +188,25 @@ def create_app(
     readiness: Readiness,
     registry: TaskRegistry | None = None,
     dispatch: Dispatcher | None = None,
+    *,
+    token: str,
 ) -> Flask:
     """Build the Flask app wiring routes to the injected collaborators."""
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"REST token must be at least {MIN_TOKEN_LENGTH} characters")
     app = Flask(__name__)
     registry = registry or TaskRegistry()
     dispatch = dispatch or (lambda _payload: None)
+    expected = f"Bearer {token}".encode()
+
+    @app.before_request
+    def require_token():  # type: ignore[unused-ignore]
+        if request.endpoint == "healthz":
+            return None
+        given = request.headers.get("Authorization", "").encode()
+        if not hmac.compare_digest(given, expected):
+            return jsonify({"error": "unauthorized"}), 401
+        return None
 
     @app.get("/healthz")
     def healthz():  # type: ignore[unused-ignore]

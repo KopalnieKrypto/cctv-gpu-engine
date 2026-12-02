@@ -196,6 +196,8 @@ Routes:
 - `POST /analyze` — accepts `task_id`, `input_presigned_urls`, and `result_presigned_url`;
 - `GET /status/<task_id>` — queued/running/completed/failed state.
 
+Every route except `/healthz` requires `Authorization: Bearer <REST_TOKEN>`. The gpu-agent generates a fresh token per container and passes it as `REST_TOKEN`; without a token of at least 32 characters the service refuses to start. `task_id` must be a UUID.
+
 The gpu-agent owns the production container lifecycle and presigned URLs. See [GPU setup](docs/SETUP_GPU.md) for the operator contract.
 
 ## Client appliance
