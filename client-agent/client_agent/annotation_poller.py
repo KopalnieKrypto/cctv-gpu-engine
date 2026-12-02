@@ -82,6 +82,13 @@ _LOWER_PRIORITY = ["nice", "-n", "10", "ionice", "-c2", "-n7"]
 #: tools run as the agent's user, who owns the projects directory the service writes to.
 ZONE_ANNOTATOR_PYTHON = "/opt/zone-annotator/current/.venv/bin/python"
 
+#: The service runs as its own user in the group of the windows and projects directories
+#: (setgid), so whatever the agent's tools leave there stays the group's to read and write.
+_GROUP_UMASK = 0o007
+
+#: serve can plant links in the projects directory; what the agent opens there is never one.
+_NO_FOLLOW = getattr(os, "O_NOFOLLOW", 0)  # shortcut: Windows has none; the box is Linux
+
 #: install-annotator.sh's shipping key (gpu-exchange#300), and the account on
 #: cctv-vps whose rrsync -wo takes it only into this box's own directory.
 DROP_KEY = Path.home() / ".ssh" / "annotation-drop"
@@ -256,6 +263,7 @@ class AnnotationPoller:
 
         output = self._windows_dir / claim.project_id / f"{claim.window_id}.mp4"
         output.parent.mkdir(parents=True, exist_ok=True)
+        _open_to_group(output.parent, 0o2750)
         try:
             began = self._trim(
                 chunks=chunks,
@@ -274,6 +282,7 @@ class AnnotationPoller:
             return True
         # serve behind the proxy answers 404 until the project has its directory.
         project_dir.mkdir(parents=True, exist_ok=True)
+        _open_to_group(project_dir, 0o2770)
         self._report("job", claim.job_id, status="awaiting_zones", clip_path=str(output.resolve()))
         # The job this window says `ready` under once its zones are drawn; it goes with the clip.
         _write_whole(_job_note(output), {"job_id": claim.job_id})
@@ -723,7 +732,12 @@ class AnnotationPoller:
         ``cut_limit_s`` (``wait=False``: not at all), then raises BlockingIOError.
         """
         self._projects_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._projects_dir / ".cutting.lock", "a+b") as handle:
+        lock = os.open(
+            self._projects_dir / ".cutting.lock", os.O_RDWR | os.O_CREAT | _NO_FOLLOW, 0o660
+        )
+        with open(lock, "r+b") as handle:
+            if fcntl is not None and os.fstat(lock).st_uid == os.getuid():
+                os.fchmod(lock, 0o660)  # serve takes it too, as another user of the group
             deadline = self._clock() + (self._cut_limit_s if wait else 0.0)
             while fcntl is not None:
                 try:
@@ -736,7 +750,19 @@ class AnnotationPoller:
             yield
 
     def _lowered(self, cmd: list[str], **kwargs: object) -> object:
-        return self._runner([*_LOWER_PRIORITY, *cmd], **kwargs)
+        return self._runner([*_LOWER_PRIORITY, *cmd], umask=_GROUP_UMASK, **kwargs)
+
+
+def _open_to_group(directory: Path, mode: int) -> None:
+    """A directory the agent made, opened to serve, another user of its setgid group, whatever
+    the agent's umask; never through a link, which serve can plant beside it."""
+    if os.name != "posix":  # shortcut: Windows dev machines have no group to share with
+        return
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | _NO_FOLLOW)
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
 
 
 def _job_note(window: Path) -> Path:
@@ -769,8 +795,9 @@ def _said(result: subprocess.CompletedProcess, tool: str) -> str:
 
 
 def _json_or_empty(path: Path) -> dict:
-    """A file zone-annotator wrote whole, or ``{}`` while it has not written one."""
+    """A file zone-annotator wrote whole, or ``{}`` while it has not written one (or a link)."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        with open(os.open(path, os.O_RDONLY | _NO_FOLLOW), encoding="utf-8") as f:
+            return json.load(f)
     except (OSError, ValueError):
         return {}

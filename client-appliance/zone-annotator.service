@@ -7,10 +7,16 @@ After=network.target
 
 [Service]
 Type=simple
-User=@AGENT@
+# Its own system user, never the agent's: the agent's /proc (its environment holds the appliance
+# token) and the agent's user manager are another uid's. Only the group is shared, on the
+# windows it reads and the projects it writes together with the agent's tools.
+User=@USER@
 Group=@GROUP@
+# What it creates in a project stays writable for the agent, which is in the group.
+UMask=0007
 # Three zones: about 265 MB of crops each per 20-minute window (zone-annotator README).
-ExecStart=/opt/zone-annotator/current/.venv/bin/python -m zone_annotator.serve --root @PROJECTS@ --windows @WINDOWS@ --max-zones 3 --port 8713
+# serve-shared.py runs zone_annotator.serve with its new databases made under that UMask.
+ExecStart=/opt/zone-annotator/current/.venv/bin/python /opt/zone-annotator/serve-shared.py --root @PROJECTS@ --windows @WINDOWS@ --max-zones 3 --port 8713
 Restart=on-failure
 RestartSec=5
 # Reached only by the tunnel on localhost, and reaches nothing itself.
@@ -18,7 +24,13 @@ IPAddressDeny=any
 IPAddressAllow=localhost
 NoNewPrivileges=yes
 ProtectSystem=strict
+# Homes and /run/user are empty here but for the two shared directories, at their own paths.
+ProtectHome=tmpfs
+BindPaths=@PROJECTS@
+BindReadOnlyPaths=@WINDOWS@
 ReadWritePaths=@PROJECTS@
+# Other users' processes, the agent among them, are not in its /proc.
+ProtectProc=invisible
 PrivateTmp=yes
 # Taking over the tool must not hand out the appliance token or the shipping key.
 InaccessiblePaths=-@HOME@/.config/cctv-client -@HOME@/.ssh -/etc/cctv-client

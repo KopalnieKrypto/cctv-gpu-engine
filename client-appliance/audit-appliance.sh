@@ -13,7 +13,8 @@
 #   check 6  sshd accepts passwords
 #   check 7  zone-annotator is not the commit, or its files not the tree, in zone-annotator.pin
 #   check 8  zone-annotator is down, or listens beyond 127.0.0.1:8713
-#   check 9  its unit lost a network or path restriction
+#   check 9  its unit lost a network or path restriction, or does not run as its own user in
+#            the group it shares windows and projects with the agent through
 #   check 10 the box's tunnel is down, or its token file is not root's and 0600
 #   check 11 no outbound TCP to Cloudflare on 7844
 #   check 12 the key packages ship with is missing, or not 0600 (gpu-exchange#300)
@@ -65,6 +66,9 @@ SSHD_CONFIG="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
 PIN_FILE="${PIN_FILE:-$(dirname "${BASH_SOURCE[0]}")/zone-annotator.pin}"
 # Who must own the tunnel token on the box; the tests own their stub token themselves.
 TOKEN_OWNER="${TOKEN_OWNER:-root}"
+# zone-annotator's account and the group it shares with the agent; the tests share their own.
+ANNOTATOR_USER="${ANNOTATOR_USER:-zone-annotator}"
+ANNOTATOR_GROUP="${ANNOTATOR_GROUP:-$ANNOTATOR_USER}"
 KNOWN_HOSTS_FILE="${KNOWN_HOSTS_FILE:-$(dirname "${BASH_SOURCE[0]}")/annotation-drop.known_hosts}"
 ONLY_CHECK=""
 HOSTS_ARG=()
@@ -267,7 +271,11 @@ printf 'ZA_LOAD=%s\n' "$(systemctl show zone-annotator.service -p LoadState --va
 printf 'ZA_ACTIVE=%s\n' "$(systemctl show zone-annotator.service -p ActiveState --value 2>/dev/null)"
 printf 'ZA_LISTEN=%s\n' "$(ss -ltnH 'sport = :8713' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
 systemctl show zone-annotator.service -p IPAddressDeny -p IPAddressAllow -p NoNewPrivileges \
-    -p ProtectSystem -p InaccessiblePaths 2>/dev/null | sed 's/^/ZA_/'
+    -p ProtectSystem -p InaccessiblePaths -p User -p Group -p ProtectHome -p ProtectProc \
+    2>/dev/null | sed 's/^/ZA_/'
+# The directories it shares with the agent through their group (install-annotator.sh).
+printf 'ZA_PROJECTS=%s\n' "$(stat -c '%G %a' "$HOME/.local/state/zone-annotator/projects" 2>/dev/null)"
+printf 'ZA_WINDOWS=%s\n' "$(stat -c '%G %a' "$HOME/.local/state/zone-annotator/windows" 2>/dev/null)"
 printf 'ZT_ACTIVE=%s\n' "$(systemctl show zone-annotator-tunnel.service -p ActiveState --value 2>/dev/null)"
 printf 'ZT_TOKEN_MODE=%s\n' "$(stat -c %a "${ZA_TOKEN:-/etc/zone-annotator/tunnel.token}" 2>/dev/null)"
 printf 'ZT_TOKEN_OWNER=%s\n' "$(stat -c %U "${ZA_TOKEN:-/etc/zone-annotator/tunnel.token}" 2>/dev/null)"
@@ -499,9 +507,20 @@ check_8() {
   pass "$host" 8 "zone-annotator active, listening only on 127.0.0.1:8713"
 }
 
-# check 9 - the effective unit still confines the tool (a drop-in can loosen what the file says).
+# check 9 - the effective unit still confines the tool (a drop-in can loosen what the file says),
+# under a uid of its own: as the agent's it reads the agent's /proc and reaches its user manager.
 check_9() {
   local host="$1" deny="$2" allow="$3" nnp="$4" protect="$5" inaccessible="$6" a problems=()
+  local user="$7" group="$8" home="$9" proc="${10}" projects="${11}" windows="${12}"
+  [[ "$user" == "$ANNOTATOR_USER" && "$group" == "$ANNOTATOR_GROUP" ]] ||
+    problems+=("runs as ${user:-root}:${group:-root}, not ${ANNOTATOR_USER}:${ANNOTATOR_GROUP}")
+  [[ "$home" == "tmpfs" ]] || problems+=("ProtectHome=${home:-unset}, not tmpfs")
+  [[ "$proc" == "invisible" || "$proc" == "noaccess" ]] ||
+    problems+=("ProtectProc=${proc:-unset}, not invisible")
+  [[ "$projects" == "$ANNOTATOR_GROUP 2770" ]] ||
+    problems+=("the projects directory is ${projects:-missing}, not $ANNOTATOR_GROUP 2770")
+  [[ "$windows" == "$ANNOTATOR_GROUP 2750" ]] ||
+    problems+=("the windows directory is ${windows:-missing}, not $ANNOTATOR_GROUP 2750")
   [[ " $deny " == *" 0.0.0.0/0 "* && " $deny " == *" ::/0 "* ]] ||
     problems+=("IPAddressDeny=${deny:-unset}, not any")
   for a in $allow; do
@@ -518,7 +537,7 @@ check_9() {
     fail "$host" 9 "zone-annotator.service is not confined: ${joined}. Fix: $FIX_ANNOTATOR (and remove any drop-in)"
     return
   fi
-  pass "$host" 9 "zone-annotator confined: localhost only, no new privileges, agent config and ~/.ssh out of reach"
+  pass "$host" 9 "zone-annotator confined: its own user, localhost only, no new privileges, agent config and ~/.ssh out of reach"
 }
 
 # check 10 - the tunnel is up and its token readable by root alone.
@@ -592,7 +611,8 @@ check_14() {
 for host in "${HOSTS_ARG[@]}"; do
   PROC_COUNT=""; ACTIVE_STATE=""; SUB_STATE=""; N_RESTARTS=""; UNIT_ENABLED=""; LINGER=""
   ZA_COMMIT=""; ZA_TREE=""; ZA_LOAD=""; ZA_ACTIVE=""; ZA_LISTEN=""; ZA_IPAddressDeny=""; ZA_IPAddressAllow=""
-  ZA_NoNewPrivileges=""; ZA_ProtectSystem=""; ZA_InaccessiblePaths=""
+  ZA_NoNewPrivileges=""; ZA_ProtectSystem=""; ZA_InaccessiblePaths=""; ZA_User=""; ZA_Group=""
+  ZA_ProtectHome=""; ZA_ProtectProc=""; ZA_PROJECTS=""; ZA_WINDOWS=""
   ZT_ACTIVE=""; ZT_TOKEN_MODE=""; ZT_TOKEN_OWNER=""; EGRESS_7844=""; ZA_DROP_KEY_MODE=""; ZA_DROP_HOSTS=""
   ZA_DROP_ADDR=""
   INSTALL_COMMIT=""; CHECKOUT_COMMIT=""; BUILD_MODIFIED=""
@@ -622,6 +642,12 @@ for host in "${HOSTS_ARG[@]}"; do
       ZA_NoNewPrivileges) ZA_NoNewPrivileges="$value" ;;
       ZA_ProtectSystem) ZA_ProtectSystem="$value" ;;
       ZA_InaccessiblePaths) ZA_InaccessiblePaths="$value" ;;
+      ZA_User) ZA_User="$value" ;;
+      ZA_Group) ZA_Group="$value" ;;
+      ZA_ProtectHome) ZA_ProtectHome="$value" ;;
+      ZA_ProtectProc) ZA_ProtectProc="$value" ;;
+      ZA_PROJECTS) ZA_PROJECTS="$value" ;;
+      ZA_WINDOWS) ZA_WINDOWS="$value" ;;
       ZT_ACTIVE) ZT_ACTIVE="$value" ;;
       ZT_TOKEN_MODE) ZT_TOKEN_MODE="$value" ;;
       ZT_TOKEN_OWNER) ZT_TOKEN_OWNER="$value" ;;
@@ -651,7 +677,8 @@ for host in "${HOSTS_ARG[@]}"; do
     [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "8" ]] && check_8 "$host" "$ZA_ACTIVE" "$ZA_LISTEN"
     [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "9" ]] &&
       check_9 "$host" "$ZA_IPAddressDeny" "$ZA_IPAddressAllow" "$ZA_NoNewPrivileges" \
-        "$ZA_ProtectSystem" "$ZA_InaccessiblePaths"
+        "$ZA_ProtectSystem" "$ZA_InaccessiblePaths" "$ZA_User" "$ZA_Group" "$ZA_ProtectHome" \
+        "$ZA_ProtectProc" "$ZA_PROJECTS" "$ZA_WINDOWS"
     [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "10" ]] && check_10 "$host" "$ZT_ACTIVE" "$ZT_TOKEN_MODE" "$ZT_TOKEN_OWNER"
     [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "11" ]] && check_11 "$host" "$EGRESS_7844"
     [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "12" ]] && check_12 "$host" "$ZA_DROP_KEY_MODE"
