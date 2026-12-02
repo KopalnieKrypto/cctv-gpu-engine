@@ -12,7 +12,9 @@ run reported zero seconds of welding over an hour of it.
 
 Two things a package cannot say come from the command line: the delivered
 vocabulary (`--collapse`, which the manifest declares and a package does not)
-and the station id the head ships under.
+and the station id the head ships under. `--collapse` is optional: without it
+the head is trained on the package's labels as they are, no comparison is run,
+and the card's `comparison` is null and its bucket empty.
 
 ## The order
 
@@ -191,7 +193,7 @@ def train_package(
     *,
     station: str,
     version: str,
-    collapse: str,
+    collapse: str | None,
     zone: str | None,
     out_dir: Path,
     check_cmd: Sequence[str],
@@ -207,22 +209,19 @@ def train_package(
     pkg = read_package(package_dir, zone)
     manifest = _as_manifest(pkg, station)
     vocabulary = resolve_collapse(manifest, collapse)
-    delivered = collapse_classes(pkg.classes, vocabulary)
+    delivered = collapse_classes(pkg.classes, vocabulary) if vocabulary else pkg.classes
 
     xs = {w.name: embed(w.images, pkg.model_input) for w in pkg.windows}
     ys = {
         w.name: np.asarray([pkg.classes.index(label) for label in w.labels], dtype=np.int64)
         for w in pkg.windows
     }
-    ys_direct = {name: remap_labels(y, pkg.classes, vocabulary)[0] for name, y in ys.items()}
 
     # #122's comparison on this package's folds: the full vocabulary scored after
     # the merge is the floor, and the delivered one trained directly must beat it.
-    merged = {
-        name: collapse_pairs(pairs, vocabulary)
-        for name, pairs in _cross_validate(pkg.windows, xs, ys, pkg.classes, fit_predict).items()
-    }
-    direct = _cross_validate(pkg.windows, xs, ys_direct, delivered, fit_predict)
+    merged = _cross_validate(pkg.windows, xs, ys, pkg.classes, fit_predict)
+    if vocabulary:
+        merged = {name: collapse_pairs(pairs, vocabulary) for name, pairs in merged.items()}
     floor = per_activity_scores(_union(merged), delivered)
     unmeasured = [c for c, s in floor.items() if not s["support"]]
     if unmeasured:
@@ -230,10 +229,14 @@ def train_package(
             f"{', '.join(unmeasured)} has no answer in any held-out fold, so the card "
             "would have no time ratio for it and the pipeline refuses such a card."
         )
-    comparison = choose_vocabulary(per_activity_scores(_union(direct), delivered), floor)
-    ships_direct = comparison["ships"] == "direct"
-    output_classes = delivered if ships_direct else pkg.classes
-    targets = ys_direct if ships_direct else ys
+    comparison, trained_as, output_classes, targets = None, "direct", pkg.classes, ys
+    if vocabulary:
+        ys_direct = {name: remap_labels(y, pkg.classes, vocabulary)[0] for name, y in ys.items()}
+        direct = _cross_validate(pkg.windows, xs, ys_direct, delivered, fit_predict)
+        comparison = choose_vocabulary(per_activity_scores(_union(direct), delivered), floor)
+        trained_as = comparison["ships"]
+        if trained_as == "direct":
+            output_classes, targets = delivered, ys_direct
 
     out_dir.mkdir(parents=True, exist_ok=True)
     artifact = fit_export(
@@ -246,7 +249,7 @@ def train_package(
         "backbone": BACKBONE,
         "preprocessing": {"model_input": list(pkg.model_input), "center_crop": False},
         "output_classes": output_classes,
-        "trained_as": comparison["ships"],
+        "trained_as": trained_as,
         "comparison": comparison,
         "hyperparameters": head_hyperparameters(next(iter(xs.values())).shape[1]),
         "artifact": artifact,
@@ -264,7 +267,8 @@ def train_package(
                 },
             }
         ],
-        "collapse": {**vocabulary, "classes": delivered},
+        # No group still writes `bucket` and `bucket_contains`: pipeline.station_card reads both.
+        "collapse": {**(vocabulary or {"bucket": None, "members": []}), "classes": delivered},
     }
     card = build_card(manifest, report, arm, training, source=SOURCE)
     card["training_material"]["package"] = pkg.provenance

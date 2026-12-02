@@ -51,7 +51,8 @@ normalisation.
       --version 1.0.0 --out-dir models
 
     # from a zone-annotator package (#301): folds, geometry and the comparison
-    # come from the package and this run; see station_package.py
+    # come from the package and this run; see station_package.py. Without
+    # --collapse the head emits the package's labels and nothing is compared.
     python benchmarks/activity/tools/train_station_head.py \
       --package hala-paczka --station hala-lewe-v1 --collapse pozostale=postoj,... \
       --zone-annotator-python /opt/zone-annotator/current/.venv/bin/python \
@@ -332,8 +333,8 @@ def main() -> int:
     ap.add_argument(
         "--collapse",
         metavar="BUCKET=A,B",
-        help="--package: the delivered vocabulary, as in evaluate_arms.py; a package "
-        "declares none, and a head is not shipped without one",
+        help="--package, optional: the delivered vocabulary, as in evaluate_arms.py; "
+        "without it the head emits the package's labels and no comparison is run",
     )
     ap.add_argument("--zone", help="--package: the zone to train on, when it holds several")
     ap.add_argument(
@@ -368,11 +369,10 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.package:
-        missing = [f"--{f}" for f in ("station", "collapse") if getattr(args, f) is None]
-        if missing or args.card_only:
+        if args.station is None or args.card_only:
             ap.error(
-                f"--package needs {', '.join(missing)}"
-                if missing
+                "--package needs --station"
+                if args.station is None
                 else "--card-only is manifest-only"
             )
         return _from_package(args)
