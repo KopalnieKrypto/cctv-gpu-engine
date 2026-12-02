@@ -155,6 +155,7 @@ REST environment:
 | Variable | Default | Meaning |
 |---|---|---|
 | `REST_PORT` | `5003` | REST listener |
+| `REST_TOKEN` | none, required | Bearer token for `/analyze` and `/status`, at least 32 characters; the gpu-agent generates one per container |
 | `MODEL_PATH` | `/app/models/yolo11s-pose.onnx` | Pose model |
 | `CLASSIFIER` | `vlm` | `vlm`, `heuristic`, or experimental `mlp` |
 | `ACTIVITY_MODEL_PATH` | `/app/models/activity-mlp-v1.0.0.onnx` | MLP weights |
@@ -172,6 +173,7 @@ docker run --rm --gpus all \
   -p 5003:5003 \
   --entrypoint python \
   -e CLASSIFIER=vlm \
+  -e REST_TOKEN="$(openssl rand -hex 32)" \
   -v cctv-hf-cache:/root/.cache/huggingface \
   ghcr.io/kopalniekrypto/cctv-gpu-engine/gpu-service:latest \
   -m gpu_service.rest_server

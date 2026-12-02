@@ -41,9 +41,20 @@ def ffmpeg_concat(
     The concat demuxer requires a listfile of ``file '<path>'`` lines. We
     write it next to the output so a failed run leaves both the listfile
     and ffmpeg stderr in place for debugging.
+
+    Each path is quoted per ffmpeg's rules (``'`` becomes ``'\\''``). The
+    demuxer splits lines before unquoting, so a path with a line break cannot
+    be quoted at all and is refused instead of adding a directive under
+    ``-safe 0``.
     """
+    entries = []
+    for p in inputs:
+        text = str(p)
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"line break in concat input path: {text!r}")
+        entries.append("file '" + text.replace("'", "'\\''") + "'\n")
     listfile = output.parent / f"{output.stem}.concat-list.txt"
-    listfile.write_text("".join(f"file '{p}'\n" for p in inputs))
+    listfile.write_text("".join(entries))
 
     argv = [
         "ffmpeg",

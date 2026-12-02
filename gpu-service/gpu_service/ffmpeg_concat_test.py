@@ -7,6 +7,9 @@ argv; an integration test under ``-m integration`` exercises real ffmpeg.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
 
 from gpu_service.ffmpeg_concat import ffmpeg_concat
 
@@ -72,6 +75,37 @@ class TestFfmpegConcat:
         assert len(lines) == 3
         for ln, src in zip(lines, inputs, strict=True):
             assert ln == f"file '{src}'"
+
+    def test_quote_in_path_is_escaped_and_adds_no_entry(self, tmp_path) -> None:
+        # Audit lead 17: an unescaped ' closed the quoted path early.
+        inputs = [tmp_path / "it's" / "a.mp4", tmp_path / "b.mp4"]
+        out = tmp_path / "out.mp4"
+        captured: dict = {}
+
+        def fake_run(argv, **kwargs):
+            captured["content"] = Path(argv[argv.index("-i") + 1]).read_text()
+
+            class _Result:
+                returncode = 0
+                stderr = b""
+
+            return _Result()
+
+        ffmpeg_concat(inputs, out, runner=fake_run)
+
+        lines = captured["content"].splitlines()
+        assert len(lines) == 2
+        assert lines[0] == "file '" + str(inputs[0]).replace("'", "'\\''") + "'"
+
+    @pytest.mark.parametrize("bad", ["a\nfile '/etc/passwd'.mp4", "a\r.mp4"])
+    def test_line_break_in_path_is_refused_before_ffmpeg_runs(self, tmp_path, bad) -> None:
+        runner = MagicMock()
+
+        with pytest.raises(ValueError):
+            ffmpeg_concat([tmp_path / bad, tmp_path / "b.mp4"], tmp_path / "out.mp4", runner=runner)
+
+        runner.assert_not_called()
+        assert not (tmp_path / "out.concat-list.txt").exists()
 
     def test_raises_when_ffmpeg_exits_non_zero(self, tmp_path) -> None:
         inputs = [tmp_path / "a.mp4", tmp_path / "b.mp4"]

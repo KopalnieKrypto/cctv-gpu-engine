@@ -33,6 +33,7 @@ from waitress import serve
 from gpu_service.ffmpeg_concat import ffmpeg_concat
 from gpu_service.http_client import PresignedHttpClient
 from gpu_service.rest_api import (
+    MIN_TOKEN_LENGTH,
     Readiness,
     TaskRegistry,
     create_app,
@@ -289,6 +290,15 @@ def _warm_up_pipeline(
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
+    # Per-container secret from the gpu-agent (#269); popped so ffmpeg and other
+    # children do not inherit it. Checked before the minutes-long warm-up.
+    token = os.environ.pop("REST_TOKEN", "")
+    if len(token) < MIN_TOKEN_LENGTH:
+        logger.error(
+            "REST_TOKEN missing or shorter than %d characters; refusing to start", MIN_TOKEN_LENGTH
+        )
+        return 1
+
     port = int(os.environ.get("REST_PORT", "5003"))
     # Per-camera detector selection (#109): the gpu-agent mounts the task's
     # zones.json before this container starts, so the model is resolved here,
@@ -375,7 +385,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_sigterm)
     signal.signal(signal.SIGINT, _on_sigterm)
 
-    app = create_app(readiness=readiness, registry=registry, dispatch=dispatch)
+    app = create_app(readiness=readiness, registry=registry, dispatch=dispatch, token=token)
     logger.info("serving REST contract on :%d", port)
     # Production WSGI server (waitress), not Werkzeug's dev server (issue #63).
     # The gpu-agent depends on this port; the dev server is single-process with

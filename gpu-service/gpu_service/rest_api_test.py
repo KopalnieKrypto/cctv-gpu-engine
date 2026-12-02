@@ -13,8 +13,12 @@ the suite runs on macOS without ffmpeg, CUDA, or boto3 reachable.
 
 from __future__ import annotations
 
+import pytest
+
 from gpu_service.rest_api import Readiness, TaskRegistry, create_app
 
+TOKEN = "t" * 64
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
 VALID_TASK_ID = "11111111-2222-3333-4444-555555555555"
 VALID_RESULT_URL = (
     f"https://r2.example.com/tenants/acme/results/{VALID_TASK_ID}/report.html?sig=abc"
@@ -39,14 +43,17 @@ def _make_client(*, ready: bool = True, dispatcher=None):
         readiness=readiness,
         registry=registry,
         dispatch=dispatcher or (lambda payload: None),
+        token=TOKEN,
     )
-    return app.test_client(), registry
+    client = app.test_client()
+    client.environ_base["HTTP_AUTHORIZATION"] = AUTH["Authorization"]
+    return client, registry
 
 
 class TestHealthz:
     def test_returns_503_while_not_ready(self) -> None:
         readiness = Readiness()
-        app = create_app(readiness=readiness)
+        app = create_app(readiness=readiness, token=TOKEN)
         client = app.test_client()
 
         response = client.get("/healthz")
@@ -56,7 +63,7 @@ class TestHealthz:
 
     def test_returns_200_once_marked_ready(self) -> None:
         readiness = Readiness()
-        app = create_app(readiness=readiness)
+        app = create_app(readiness=readiness, token=TOKEN)
         client = app.test_client()
 
         readiness.mark_ready()
@@ -115,6 +122,84 @@ class TestAnalyzeValidation:
         )
 
         assert response.status_code == 400
+
+
+class TestAuth:
+    """#269: every route but /healthz requires the per-container token the
+    gpu-agent generated and passed in as REST_TOKEN."""
+
+    def _client(self, dispatched: list):
+        readiness = Readiness()
+        readiness.mark_ready()
+        registry = TaskRegistry()
+        registry.set_running(VALID_TASK_ID, progress=0.5)
+        app = create_app(
+            readiness=readiness, registry=registry, dispatch=dispatched.append, token=TOKEN
+        )
+        return app.test_client()
+
+    @pytest.mark.parametrize(
+        "headers",
+        [{}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}, {"X-Token": TOKEN}],
+    )
+    def test_analyze_and_status_refuse_missing_or_wrong_token(self, headers) -> None:
+        dispatched: list = []
+        client = self._client(dispatched)
+
+        analyze = client.post("/analyze", json=_valid_payload(), headers=headers)
+        status = client.get(f"/status/{VALID_TASK_ID}", headers=headers)
+
+        assert analyze.status_code == 401
+        assert status.status_code == 401
+        assert status.get_json() == {"error": "unauthorized"}
+        assert dispatched == []
+
+    def test_correct_token_is_accepted(self) -> None:
+        dispatched: list = []
+        client = self._client(dispatched)
+
+        assert client.get(f"/status/{VALID_TASK_ID}", headers=AUTH).status_code == 200
+
+    def test_healthz_needs_no_token(self) -> None:
+        client = self._client([])
+
+        assert client.get("/healthz").status_code == 200
+
+    @pytest.mark.parametrize("token", ["", "short", "x" * 31])
+    def test_refuses_to_build_with_missing_or_short_token(self, token) -> None:
+        with pytest.raises(ValueError):
+            create_app(readiness=Readiness(), token=token)
+
+
+class TestAnalyzeTaskId:
+    """task_id becomes a directory under WORKDIR and part of the ffmpeg concat
+    list, so only a UUID is accepted (audit leads 16 and 17)."""
+
+    @pytest.mark.parametrize(
+        ("task_id", "url_segment"),
+        [
+            ("../escaped", "..%2Fescaped"),
+            ("/abs/escape", "%2Fabs%2Fescape"),
+            ("a'b", "a%27b"),
+            ("a\nfile '/etc/passwd'", "a%0Afile%20%27%2Fetc%2Fpasswd%27"),
+            (VALID_TASK_ID + "\n", VALID_TASK_ID + "%0A"),
+            ("t-1", "t-1"),
+        ],
+    )
+    def test_rejects_non_uuid_task_id(self, task_id, url_segment) -> None:
+        dispatched: list = []
+        client, _ = _make_client(dispatcher=dispatched.append)
+        payload = _valid_payload()
+        payload["task_id"] = task_id
+        payload["result_presigned_url"] = (
+            f"https://r2.example.com/tenants/acme/results/{url_segment}/result.json"
+        )
+
+        response = client.post("/analyze", json=payload)
+
+        assert response.status_code == 400
+        assert "task_id" in response.get_json()["error"]
+        assert dispatched == []
 
 
 class TestAnalyzeTenantGuard:
@@ -262,11 +347,12 @@ class TestQueuedState:
             readiness=readiness,
             registry=registry,
             dispatch=lambda payload: registry.set_running(payload["task_id"], progress=0.25),
+            token=TOKEN,
         )
         client = app.test_client()
 
-        client.post("/analyze", json=_valid_payload())
-        response = client.get(f"/status/{VALID_TASK_ID}")
+        client.post("/analyze", json=_valid_payload(), headers=AUTH)
+        response = client.get(f"/status/{VALID_TASK_ID}", headers=AUTH)
 
         assert response.status_code == 200
         assert response.get_json() == {"state": "running", "progress": 0.25}
