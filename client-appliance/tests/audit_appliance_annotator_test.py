@@ -48,6 +48,12 @@ HEALTHY = {
     "ZA_InaccessiblePaths": (
         "-/home/cameraboy/.config/cctv-client -/home/cameraboy/.ssh -/etc/cctv-client"
     ),
+    "ZA_User": "zone-annotator",
+    "ZA_Group": "zone-annotator",
+    "ZA_ProtectHome": "tmpfs",
+    "ZA_ProtectProc": "invisible",
+    "ZA_PROJECTS": "zone-annotator 2770",
+    "ZA_WINDOWS": "zone-annotator 2750",
     "ZT_ACTIVE": "active",
     "ZT_TOKEN_MODE": "600",
     "ZT_TOKEN_OWNER": "root",
@@ -123,6 +129,16 @@ def test_a_box_without_annotation_skips_and_keeps_its_exit_code(tmp_path: Path) 
         (9, {"ZA_IPAddressDeny": ""}, "IPAddressDeny"),
         (9, {"ZA_ProtectSystem": "no"}, "ProtectSystem"),
         (9, {"ZA_InaccessiblePaths": "-/etc/cctv-client"}, "cctv-client"),
+        # Audit run-2 lead 4: as the agent's uid it reads the agent's /proc and user manager.
+        (9, {"ZA_User": "cameraboy", "ZA_Group": "cameraboy"}, "cameraboy"),
+        (9, {"ZA_User": ""}, "root"),
+        (9, {"ZA_ProtectHome": "no"}, "ProtectHome"),
+        (9, {"ZA_ProtectProc": "default"}, "ProtectProc"),
+        # A box the installer has not migrated: the projects are the agent's alone.
+        (9, {"ZA_PROJECTS": "cameraboy 750"}, "projects"),
+        (9, {"ZA_PROJECTS": ""}, "projects"),
+        # serve may only read the footage.
+        (9, {"ZA_WINDOWS": "zone-annotator 2770"}, "windows"),
         (10, {"ZT_TOKEN_MODE": "644"}, "644"),
         # 0600 is no guard when the agent owns the file: it reads the tunnel token.
         (10, {"ZT_TOKEN_OWNER": "cameraboy"}, "owned by cameraboy"),
@@ -190,8 +206,15 @@ def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
     (home / ".ssh" / "annotation-drop").write_text("k")
     (home / ".ssh" / "annotation-drop").chmod(0o600)
     (home / ".ssh" / "annotation-drop.known_hosts").write_text(KNOWN_HOSTS)
+    # Shared with the tester's own group: no test machine has the zone-annotator group.
+    group = subprocess.run(["id", "-gn"], capture_output=True, text=True).stdout.strip()
+    for name, mode in (("projects", 0o2770), ("windows", 0o2750)):
+        shared = home / ".local" / "state" / "zone-annotator" / name
+        shared.mkdir(parents=True)
+        shared.chmod(mode)
     names = ("IPAddressDeny", "IPAddressAllow", "NoNewPrivileges", "ProtectSystem")
-    props = "\n".join(f"{n}={HEALTHY[f'ZA_{n}']}" for n in (*names, "InaccessiblePaths"))
+    names += ("InaccessiblePaths", "User", "ProtectHome", "ProtectProc")
+    props = "\n".join(f"{n}={HEALTHY[f'ZA_{n}']}" for n in names) + f"\nGroup={group}"
     (stub / "systemctl").write_text(
         "#!/usr/bin/env bash\n"
         'case "$*" in\n'
@@ -222,7 +245,7 @@ def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
 
         # The stub token belongs to whoever runs the test, not to root.
         me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
-        result = _audit(tmp_path, "", ssh=ssh, tree=tree, TOKEN_OWNER=me)
+        result = _audit(tmp_path, "", ssh=ssh, tree=tree, TOKEN_OWNER=me, ANNOTATOR_GROUP=group)
 
     for check in range(7, 14):
         assert _line(result.stdout, check).startswith("PASS"), result.stdout + result.stderr

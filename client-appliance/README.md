@@ -170,6 +170,16 @@ paczka, instalator.
    katalogu tymczasowego roota i dopiero tę kopię sprawdza i rozpakowuje, a smoke
    paczki uruchamia jako agent. Paczka musi więc być czytelna dla agenta.
 
+   Usługa działa na własnym koncie systemowym `zone-annotator`, nie na koncie agenta:
+   inaczej przejęte narzędzie czytałoby `/proc` agenta (token appliance w środowisku)
+   i sięgało jego menedżera użytkownika (audyt run-2, leady 4 i 5). Instalator zakłada
+   konto i grupę `zone-annotator` i dopisuje do niej agenta. Grupa jest jedynym, co
+   dzielą: `windows/` (2750, usługa tylko czyta) i `projects/` (2770, piszą oboje),
+   z bitem setgid, żeby nowe pliki też były grupy. Dane z wcześniejszej instalacji
+   oddaje grupie jako agent (`find -P`, `chgrp -h`), bez wchodzenia w dowiązania.
+   Gdy agent dopiero co trafił do grupy, instalator restartuje jego menedżer
+   użytkownika (`user@<uid>.service`), bo działający proces nie widzi nowej grupy.
+
    Na końcu wypisuje dwie rzeczy. Pierwsza to dwie linie `ANNOTATION_*` do `platform.env` agenta,
    bez nich agent nie wycina okien. Druga to linia
    `annotation-drop.sh add <uuid> "ssh-ed25519 …"`. Uruchamiasz ją na cctv-vps
@@ -416,7 +426,9 @@ zielonych check 1-4.
 - 7: wersja równa `zone-annotator.pin`, a pliki wydania (bez `.venv`) dają drzewo z jego
   drugiej linii, więc audyt widzi też zmianę plików po instalacji;
 - 8: usługa działa i słucha tylko na `127.0.0.1:8713`;
-- 9: efektywny unit nadal ma ograniczenia sieci i ścieżek, więc drop-in też się liczy;
+- 9: efektywny unit nadal ma ograniczenia sieci i ścieżek, więc drop-in też się liczy,
+  działa jako `zone-annotator:zone-annotator` z `ProtectHome=tmpfs` i `ProtectProc=invisible`,
+  a `projects/` i `windows/` są grupy `zone-annotator` z prawami 2770 i 2750;
 - 10: tunel działa, a plik tokenu należy do roota i ma prawa 0600;
 - 11: jest wyjście TCP na 7844;
 - 12: klucz wysyłki `~/.ssh/annotation-drop` istnieje i ma prawa 0600;
@@ -535,7 +547,8 @@ sekcji Troubleshooting.
 | `harden-appliance.sh` | krok root dla nowego boxa — ufw tylko z Tailscale, SSH na klucz, linger |
 | `install-annotator.sh` | idempotentny installer **root** zone-annotatora za proxy i tunelu boxa (gpu-exchange#298) |
 | `zone-annotator.pin` | jedyne miejsce z wersją zone-annotatora: pełny commit i jego drzewo |
-| `zone-annotator.service` | systemd unit zone-annotatora — tylko localhost, bez dostępu do konfiguracji agenta i `~/.ssh`, niższy priorytet niż nagrywanie |
+| `zone-annotator.service` | systemd unit zone-annotatora — własny user `zone-annotator`, tylko localhost, z domów widzi tylko `windows/` i `projects/`, niższy priorytet niż nagrywanie |
+| `zone-annotator-serve.py` | to, co uruchamia unit: `zone_annotator.serve` z nowymi bazami sqlite zapisywalnymi dla grupy |
 | `zone-annotator-tunnel.service` | systemd unit `cloudflared` — token przez `LoadCredential`, nigdy w argv |
 
 ## Tryby pracy: standalone vs platform mode (issue #30)

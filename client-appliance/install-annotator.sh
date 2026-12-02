@@ -18,15 +18,26 @@
 #
 #     /opt/zone-annotator/releases/<commit>/   the tool and its venv, root-owned
 #     /opt/zone-annotator/current              symlink to the release the unit runs
+#     /opt/zone-annotator/serve-shared.py      what the unit runs: serve, under the group's umask
+#
+# The service runs as its own system user, zone-annotator, never as the agent (audit run-2,
+# leads 4 and 5). The agent joins its group, and the group is all the two share: the windows
+# the agent cuts and serve reads, and the projects both write.
 #
 # DESTDIR prefixes every root-owned path and lifts the root check, so the tests run this script
-# for real; SYSTEMCTL and RUNUSER stand in for systemctl and runuser there.
+# for real; SYSTEMCTL, RUNUSER, USERADD, GROUPADD and USERMOD stand in for those tools there,
+# and ANNOTATOR_USER and ANNOTATOR_GROUP for accounts a test machine does not have.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESTDIR="${DESTDIR:-}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 RUNUSER="${RUNUSER:-runuser}"
+USERADD="${USERADD:-useradd}"
+GROUPADD="${GROUPADD:-groupadd}"
+USERMOD="${USERMOD:-usermod}"
+ANNOTATOR_USER="${ANNOTATOR_USER:-zone-annotator}"
+ANNOTATOR_GROUP="${ANNOTATOR_GROUP:-$ANNOTATOR_USER}"
 
 log() { printf '[install-annotator] %s\n' "$*"; }
 die() { printf '[install-annotator] %s\n' "$*" >&2; exit 1; }
@@ -118,7 +129,7 @@ else
     # service user cannot read.
     UV_PROJECT_ENVIRONMENT="$RELEASE/.venv" UV_PYTHON_DOWNLOADS=never \
         "$UV" sync --project "$RELEASE" --frozen --no-dev --python python3 -q
-    # Code from the package runs as the agent, the user the service runs as anyway.
+    # Code from the package runs as the agent, the user its command-line tools run as anyway.
     SMOKE="$(as_agent mktemp -d)"
     (cd "$RELEASE" && as_agent .venv/bin/python -m zone_annotator.smoke_phase1 --out "$SMOKE/out")
     ln -sfn "releases/$PIN" "$PREFIX/current"
@@ -126,11 +137,45 @@ else
     CHANGED=1
 fi
 
+# Not in the release: what check 7 of the audit compares stays the pinned tree.
+SERVE="$PREFIX/serve-shared.py"
+if ! cmp -s "$SCRIPT_DIR/zone-annotator-serve.py" "$SERVE"; then
+    log "installing $SERVE"
+    install -m 0644 "$SCRIPT_DIR/zone-annotator-serve.py" "$SERVE"
+    CHANGED=1
+fi
+
+# The service's own account, and the agent in its group.
+getent group "$ANNOTATOR_GROUP" >/dev/null || "$GROUPADD" --system "$ANNOTATOR_GROUP"
+if ! getent passwd "$ANNOTATOR_USER" >/dev/null; then
+    log "creating the system user $ANNOTATOR_USER"
+    "$USERADD" --system --gid "$ANNOTATOR_GROUP" --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin "$ANNOTATOR_USER"
+fi
+JOINED=0
+if ! id -nG "$AGENT" | tr ' ' '\n' | grep -qxF "$ANNOTATOR_GROUP"; then
+    log "adding $AGENT to the group $ANNOTATOR_GROUP"
+    "$USERMOD" -aG "$ANNOTATOR_GROUP" "$AGENT"
+    JOINED=1
+fi
+
 # Footage the agent cuts for the panel, and the projects the tool writes.
 AGENT_HOME="${AGENT_HOME:-$(getent passwd "$AGENT" | cut -d: -f6)}"
-GROUP="$(id -gn "$AGENT")"
 STATE="$AGENT_HOME/.local/state/zone-annotator"
-as_agent install -d -m 0750 "$STATE/windows" "$STATE/projects"
+as_agent mkdir -p -m 0750 "$STATE/windows" "$STATE/projects"
+# The group's, setgid so what is made later is the group's too. What an earlier install left is
+# the agent's alone; it is handed over as the agent, never through a link (chmod skips links).
+as_agent find -P "$STATE/windows" "$STATE/projects" -user "$AGENT" ! -group "$ANNOTATOR_GROUP" \
+    -exec chgrp -h "$ANNOTATOR_GROUP" {} +
+as_agent find -P "$STATE/projects" -mindepth 1 -user "$AGENT" \( \
+    \( -type d ! -perm -2070 -exec chmod g+rwxs {} + \) -o \
+    \( -type f ! -perm -0060 -exec chmod g+rw {} + \) \)
+as_agent find -P "$STATE/windows" -mindepth 1 -user "$AGENT" \( \
+    \( -type d ! -perm -2050 -exec chmod g+rxs {} + \) -o \
+    \( -type f ! -perm -0040 -exec chmod g+r {} + \) \)
+# serve writes projects and only reads windows (its unit binds them read-only, too).
+as_agent chmod 2770 "$STATE/projects"
+as_agent chmod 2750 "$STATE/windows"
 
 # Writes a unit only when its text differs and says so in UNIT_CHANGED, not in its status: a
 # caller testing that status would switch set -e off inside.
@@ -156,11 +201,22 @@ run_unit() {
     fi
 }
 
-put_unit zone-annotator.service "$(sed -e "s|@AGENT@|$AGENT|g" -e "s|@GROUP@|$GROUP|g" \
+put_unit zone-annotator.service "$(sed -e "s|@USER@|$ANNOTATOR_USER|g" -e "s|@GROUP@|$ANNOTATOR_GROUP|g" \
     -e "s|@HOME@|$AGENT_HOME|g" -e "s|@PROJECTS@|$STATE/projects|g" -e "s|@WINDOWS@|$STATE/windows|g" \
     "$SCRIPT_DIR/zone-annotator.service")"
 CHANGED=$((CHANGED | UNIT_CHANGED))
 run_unit zone-annotator.service "$CHANGED"
+
+# A process keeps the groups it started with: without the new one the agent cannot write what
+# serve writes into a project. A user-mode agent gets it from a fresh user manager.
+if ((JOINED)); then
+    if [[ -f "$AGENT_HOME/.config/systemd/user/cctv-client.service" ]]; then
+        log "restarting $AGENT's user manager, so the agent runs in the group $ANNOTATOR_GROUP"
+        "$SYSTEMCTL" restart "user@$(id -u "$AGENT").service"
+    else
+        log "restart the agent, so it runs in the group $ANNOTATOR_GROUP: sudo systemctl restart cctv-client"
+    fi
+fi
 
 # cloudflared, pinned and checksummed as in gpu-exchange's install-cloudflared-sglang.sh: bump the
 # version and both hashes together (github.com/cloudflare/cloudflared/releases).

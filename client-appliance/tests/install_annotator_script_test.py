@@ -111,6 +111,13 @@ def _closed_port() -> int:
 
 
 APPLIANCE = "3f2b8c1e-9d4a-4e6b-8a7f-2c5d1e0b9a64"
+#: An account no test machine has: the installer's useradd is a stub there.
+SERVICE_USER = "zone-annotator-test"
+
+
+def _id(flag: str) -> str:
+    """The tester's ``id -un`` or ``id -gn``: the agent, and the group shared with the service."""
+    return subprocess.run(["id", flag], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def _run(
@@ -141,6 +148,12 @@ def _run(
         f'#!/usr/bin/env bash\necho "$*" >>"{tmp_path / "runuser.log"}"\nshift 3\nexec "$@"\n'
     )
     runuser.chmod(0o755)
+    # No service account exists on a test machine, so these only log. The group the service
+    # shares is the tester's own, which the tester, standing in for the agent, may hand files to.
+    for tool in ("useradd", "groupadd", "usermod"):
+        stub = tmp_path / tool
+        stub.write_text(f'#!/usr/bin/env bash\necho "{tool} $*" >>"{tmp_path / "accounts.log"}"\n')
+        stub.chmod(0o755)
     env = {
         "PATH": os.environ["PATH"],
         "DESTDIR": str(destdir),
@@ -149,14 +162,18 @@ def _run(
         "ZONE_ANNOTATOR_TREE": tree or tar.with_suffix(".tree").read_text(),
         "SYSTEMCTL": str(systemctl),
         "RUNUSER": str(runuser),
+        "USERADD": str(tmp_path / "useradd"),
+        "GROUPADD": str(tmp_path / "groupadd"),
+        "USERMOD": str(tmp_path / "usermod"),
+        "ANNOTATOR_USER": SERVICE_USER,
+        "ANNOTATOR_GROUP": _id("-gn"),
         "CLOUDFLARED": str(cloudflared),
         "EGRESS_HOST": "127.0.0.1",
         "EGRESS_PORT": str(egress_port),
         **extra_env,
     }
-    user = subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
     return subprocess.run(
-        ["bash", str(INSTALL), user, str(tar), appliance],
+        ["bash", str(INSTALL), _id("-un"), str(tar), appliance],
         capture_output=True,
         text=True,
         env=env,
@@ -255,27 +272,40 @@ def test_installs_a_confined_unit_with_absolute_paths(tmp_path: Path, tunnel_por
     home = tmp_path / "home"
     projects = home / ".local" / "state" / "zone-annotator" / "projects"
     windows = home / ".local" / "state" / "zone-annotator" / "windows"
-    user = subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
 
     def values(key: str) -> list[str]:
         return directive_values(unit, "Service", key)
 
     assert "%h" not in unit.read_text()
-    assert values("User") == [user]
+    # Audit run-2 lead 4: under the agent's uid it read the agent's /proc and user manager.
+    assert values("User") == [SERVICE_USER] != [_id("-un")]
+    assert values("Group") == [_id("-gn")]
+    assert values("UMask") == ["0007"]
     assert values("ExecStart") == [
-        "/opt/zone-annotator/current/.venv/bin/python -m zone_annotator.serve"
+        "/opt/zone-annotator/current/.venv/bin/python /opt/zone-annotator/serve-shared.py"
         f" --root {projects} --windows {windows} --max-zones 3 --port 8713"
     ]
+    serve = tmp_path / "root" / "opt" / "zone-annotator" / "serve-shared.py"
+    assert serve.read_bytes() == (ROOT / "zone-annotator-serve.py").read_bytes()
+    assert serve.stat().st_mode & 0o777 == 0o644
     assert values("IPAddressDeny") == ["any"]
     assert values("IPAddressAllow") == ["localhost"]
     assert values("NoNewPrivileges") == ["yes"]
     assert values("ProtectSystem") == ["strict"]
+    assert values("ProtectHome") == ["tmpfs"]
+    assert values("ProtectProc") == ["invisible"]
+    assert values("BindPaths") == [str(projects)]
+    assert values("BindReadOnlyPaths") == [str(windows)]
     assert values("ReadWritePaths") == [str(projects)]
     inaccessible = " ".join(values("InaccessiblePaths")).split()
     assert f"-{home}/.config/cctv-client" in inaccessible
     assert f"-{home}/.ssh" in inaccessible
     assert values("CPUWeight") and values("IOWeight") and values("MemoryMax")
-    assert projects.is_dir() and windows.is_dir()
+    for shared, mode in ((projects, 0o2770), (windows, 0o2750)):
+        assert shared.stat().st_mode & 0o7777 == mode, shared
+        assert shared.group() == _id("-gn")
+    accounts = (tmp_path / "accounts.log").read_text()
+    assert f"--system --gid {_id('-gn')}" in accounts and SERVICE_USER in accounts
     calls = (tmp_path / "systemctl.log").read_text().splitlines()
     assert "daemon-reload" in calls
     assert "enable zone-annotator.service" in calls
@@ -306,6 +336,69 @@ def test_second_run_changes_nothing(tmp_path: Path, tunnel_port: int) -> None:
     assert _tree(tmp_path / "root", tmp_path / "home") == before
     calls = log.read_text().splitlines() if log.exists() else []
     assert not [c for c in calls if c.split()[0] in {"daemon-reload", "enable", "restart"}], calls
+
+
+def test_a_rerun_hands_the_agents_old_data_to_the_group_and_follows_no_link(
+    tmp_path: Path, tunnel_port: int
+) -> None:
+    """On a box where serve ran as the agent, projects and windows were the agent's alone."""
+    tar, commit = _package(tmp_path)
+    state = tmp_path / "home" / ".local" / "state" / "zone-annotator"
+    crops = state / "projects" / "p1" / "crops" / "c1"
+    crops.mkdir(parents=True)
+    labels = state / "projects" / "p1" / "labels.sqlite"
+    labels.write_bytes(b"labels")
+    window = state / "windows" / "p1" / "w1.mp4"
+    window.parent.mkdir(parents=True)
+    window.write_bytes(b"clip")
+    outside = tmp_path / "home" / "agent-only"
+    outside.write_bytes(b"agent's")
+    (crops.parent / "link").symlink_to(outside)
+    for path, mode in [
+        (crops, 0o755),
+        (labels, 0o644),
+        (window.parent, 0o755),
+        (window, 0o600),
+        (outside, 0o600),
+    ]:
+        path.chmod(mode)
+    for top in (state / "projects", state / "windows"):
+        top.chmod(0o750)
+
+    result = _run(tmp_path, tar, commit, egress_port=tunnel_port)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    modes = {p: p.stat().st_mode & 0o7777 for p in (crops, labels, window, window.parent)}
+    assert modes == {crops: 0o2775, labels: 0o664, window: 0o640, window.parent: 0o2755}
+    assert labels.read_bytes() == b"labels" and window.read_bytes() == b"clip"
+    assert outside.stat().st_mode & 0o7777 == 0o600 and outside.read_bytes() == b"agent's"
+
+
+def test_the_agent_joins_the_group_and_restarts_to_hold_it(
+    tmp_path: Path, tunnel_port: int
+) -> None:
+    """A running process keeps the groups it started with, so the agent's user manager starts
+    over; without the group it can no longer write what serve wrote into a project."""
+    tar, commit = _package(tmp_path)
+    user_unit = tmp_path / "home" / ".config" / "systemd" / "user" / "cctv-client.service"
+    user_unit.parent.mkdir(parents=True)
+    user_unit.write_text("[Service]\n")
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    (stubs / "id").write_text(
+        '#!/usr/bin/env bash\n[[ "$1" == -nG ]] && { echo other; exit; }\nexec /usr/bin/id "$@"\n'
+    )
+    (stubs / "id").chmod(0o755)
+
+    result = _run(
+        tmp_path, tar, commit, egress_port=tunnel_port, PATH=f"{stubs}:{os.environ['PATH']}"
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    accounts = (tmp_path / "accounts.log").read_text()
+    assert f"usermod -aG {_id('-gn')} {_id('-un')}" in accounts
+    calls = (tmp_path / "systemctl.log").read_text().splitlines()
+    assert f"restart user@{_id('-u')}.service" in calls
 
 
 TOKEN = "eyJhIjoiZmFrZS10dW5uZWwtdG9rZW4ifQ"
@@ -436,7 +529,9 @@ def test_root_changes_the_agents_home_only_as_the_agent(tmp_path: Path, tunnel_p
     assert all(c.startswith(f"-u {user} -- ") for c in calls), calls
     ran = "\n".join(calls)
     for step in (
-        "install -d -m 0750",
+        "mkdir -p -m 0750",
+        "chgrp -h",
+        "chmod 2770",
         "ssh-keygen",
         "chmod 0600",
         f"cat {staged}",

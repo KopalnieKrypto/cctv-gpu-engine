@@ -1285,3 +1285,85 @@ def test_a_report_the_platform_answers_404_or_409_is_not_sent_again(tmp_path, co
 
     assert [r["status"] for r in platform.reports] == ["applied"]
     assert not list((tmp_path / "reports").iterdir())
+
+
+# ----- zone-annotator as its own user, sharing only a group (audit run-2, leads 4 and 5) -----
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="file modes: the box is Linux")
+def test_the_project_directory_the_box_makes_is_open_to_serves_group(tmp_path):
+    """serve, another user in the setgid group, creates the project inside it."""
+    (tmp_path / "projects").mkdir()
+    poller = a_poller(
+        tmp_path, platform=FakePlatform(claims=[a_claim()]), buffer=FakeBuffer([a_chunk(tmp_path)])
+    )
+
+    poller.run_once()
+
+    assert (tmp_path / "projects" / "project-1").stat().st_mode & 0o7777 == 0o2770
+
+
+def test_every_tool_runs_with_a_umask_that_leaves_its_files_to_the_group(tmp_path):
+    """What ingest writes into a project, serve writes next; what ffmpeg glues, serve reads."""
+    a_project(tmp_path)
+    umasks: list[object] = []
+
+    def runner(cmd, **kw):
+        umasks.append(kw.get("umask"))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    poller = a_poller(
+        tmp_path,
+        platform=FakePlatform(claims=[a_later_claim()]),
+        buffer=FakeBuffer([a_chunk(tmp_path)]),
+        runner=runner,
+    )
+
+    poller.run_once()
+
+    assert len(umasks) == 2 and set(umasks) == {0o007}, umasks
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks and O_NOFOLLOW: the box is Linux")
+def test_a_link_planted_as_the_cutting_lock_is_not_followed(tmp_path):
+    """serve may write the projects directory; the agent's lock must not open anything else."""
+    doomed = a_project_on_the_box(tmp_path)
+    elsewhere = tmp_path / "agent-home" / "made-through-the-link"
+    elsewhere.parent.mkdir()
+    (tmp_path / "projects" / ".cutting.lock").symlink_to(elsewhere)
+    platform = FakePlatform(claims=[a_delete_claim()])
+
+    a_poller(tmp_path, platform=platform, buffer=FakeBuffer()).run_once()
+
+    assert not elsewhere.exists()
+    assert platform.reports[-1]["status"] == "failed", platform.reports
+    assert all(p.exists() for p in doomed)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="file modes: the box is Linux")
+def test_a_cutting_lock_the_agent_creates_is_open_to_serves_group(tmp_path):
+    """serve takes the same lock before every cut, as another user of the group."""
+    a_project_on_the_box(tmp_path)
+
+    a_poller(
+        tmp_path, platform=FakePlatform(claims=[a_delete_claim()]), buffer=FakeBuffer()
+    ).run_once()
+
+    assert (tmp_path / "projects" / ".cutting.lock").stat().st_mode & 0o777 == 0o660
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks and O_NOFOLLOW: the box is Linux")
+def test_a_ledger_planted_as_a_link_is_not_read(tmp_path):
+    """A split.json serve swapped for a link to an agent file must not reach the panel."""
+    project = a_project_with_clips(tmp_path)
+    outside = tmp_path / "agent-home" / "ledger.json"
+    outside.parent.mkdir()
+    outside.write_text(json.dumps({"entries": [DECLARED]}), encoding="utf-8")
+    (project / "split.json").symlink_to(outside)
+    platform = FakePlatform(claims=[a_split_claim()])
+    tool = SplitTool(project, code=1, err="split refused")
+
+    a_poller(tmp_path, platform=platform, buffer=FakeBuffer(), runner=tool).run_once()
+
+    assert platform.reports[-1]["ledger"] == {"entries": []}, platform.reports
+    assert "declare" in tool.commands[0]
