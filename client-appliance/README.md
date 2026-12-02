@@ -189,7 +189,7 @@ Jeśli na urządzeniu **nie masz hasła sudo**, użyj `install-user.sh` zamiast
 
 | Masz roota / hasło sudo? | Skrypt | Layout | Unit |
 |---|---|---|---|
-| **Tak** (domyślnie) | `sudo ./client-appliance/install.sh` | user `cctv`, `/opt/cctv-client`, `/etc/cctv-client` | `/etc/systemd/system/cctv-client.service` (`WantedBy=multi-user.target`) |
+| **Tak** (domyślnie) | `sudo ./client-appliance/install.sh` | user `cctv`, `/opt/cctv-client` (venv należy do roota, `cctv` pisze tylko w swoich `.local`, `.config`, `.ssh`, `.cache`), `/etc/cctv-client` | `/etc/systemd/system/cctv-client.service` (`WantedBy=multi-user.target`) |
 | **Nie** | `./client-appliance/install-user.sh` (**nie** przez sudo) | wszystko w `$HOME`: `~/.local/share/cctv-client`, `~/.config/cctv-client` | `~/.config/systemd/user/cctv-client.service` (z `cctv-client-user.service`, `WantedBy=default.target`) |
 
 Preferuj wariant root, jeśli masz wybór — jeden appliance na maszynę, config
@@ -292,7 +292,10 @@ sudo systemctl restart cctv-client
 ```
 
 `install.sh` przesynchronizuje deps w venv, podmieni unit file (jeśli się
-zmienił), zostawi `/etc/cctv-client/*.env` nietknięte. Kontrola wersji:
+zmienił), zostawi `/etc/cctv-client/*.env` nietknięte. Venv, w którym coś
+należy do `cctv` (instalacje sprzed audytu 12.2026), buduje od nowa jako roota,
+bo inaczej uruchomiłby jako root kod podłożony przez `cctv`; nagrania w
+`.local` zostają. Kontrola wersji:
 `git -C /opt/src/cctv-gpu-engine rev-parse HEAD`.
 
 ### Co box raportuje jako swoją wersję
