@@ -100,7 +100,7 @@ def test_authenticated_rtsp_url_injects_creds_from_environ() -> None:
     url = "rtsp://192.168.88.89:554/unicast/c1/s0/live"
 
     assert (
-        authenticated_rtsp_url(url, environ)
+        authenticated_rtsp_url(url, environ, {"192.168.88.89"})
         == "rtsp://admin:Dummy%23Pass12@192.168.88.89:554/unicast/c1/s0/live"
     )
 
@@ -112,7 +112,7 @@ def test_authenticated_rtsp_url_noop_when_no_creds_configured() -> None:
 
     url = "rtsp://192.168.88.89:554/unicast/c1/s0/live"
 
-    assert authenticated_rtsp_url(url, {}) == url
+    assert authenticated_rtsp_url(url, {}, {"192.168.88.89"}) == url
 
 
 def test_authenticated_rtsp_url_noop_when_already_credentialed() -> None:
@@ -123,7 +123,30 @@ def test_authenticated_rtsp_url_noop_when_already_credentialed() -> None:
     environ = {"RTSP_DEFAULT_USER": "admin", "RTSP_DEFAULT_PASS": "envpass"}
     url = "rtsp://cam:hardcoded@192.168.1.198:554/V_ENC_000"
 
-    assert authenticated_rtsp_url(url, environ) == url
+    assert authenticated_rtsp_url(url, environ, {"192.168.1.198"}) == url
+
+
+def test_authenticated_rtsp_url_keeps_the_default_pair_from_hosts_discovery_did_not_find() -> None:
+    """Audit 2026-12, lead 10: a tenant can set any rtsp:// URL on its camera, and
+    the recorder sent the site's default camera password to whatever host it
+    named. The default pair goes only to hosts discovery found on the box's LAN;
+    the operator's per-IP pair still goes to its own IP."""
+    from client_agent.appliance import authenticated_rtsp_url
+
+    environ = {
+        "RTSP_DEFAULT_USER": "admin",
+        "RTSP_DEFAULT_PASS": "dummy-default",
+        "RTSP_CAM_192_168_50_2_USER": "cam2",
+        "RTSP_CAM_192_168_50_2_PASS": "dummy-cam2",
+    }
+    found = {"192.168.88.85"}
+
+    for url in ("rtsp://203.0.113.9:554/x", "rtsp://192.168.88.200:554/x", "rtsp://cam.example/x"):
+        assert authenticated_rtsp_url(url, environ, found) == url
+    assert (
+        authenticated_rtsp_url("rtsp://192.168.50.2:554/x", environ, found)
+        == "rtsp://cam2:dummy-cam2@192.168.50.2:554/x"
+    )
 
 
 # ----- 2. default_recordings_dir: XDG state dir -----
@@ -285,7 +308,9 @@ def test_main_serves_built_app_on_8080_via_waitress(
     3. Builds the Flask app via the shared ``build_app`` helper — the
        same one Docker uses, so a regression that broke it would fail
        both entrypoints.
-    4. Hands the app to ``waitress.serve(host=0.0.0.0, port=8080)``.
+    4. Hands the app to ``waitress.serve(host=127.0.0.1, port=8080)``: the panel
+       has no login, so operators reach it only through an SSH tunnel, and it
+       answers only to the Host names that tunnel produces (DNS rebinding).
 
     We mock ``waitress.serve`` (boundary — would otherwise bind a real
     socket). ``build_app`` no longer touches R2 (#29), so nothing else needs
@@ -326,8 +351,11 @@ def test_main_serves_built_app_on_8080_via_waitress(
     from flask import Flask
 
     assert isinstance(served_app, Flask)
-    assert kwargs.get("host") == "0.0.0.0"
+    assert kwargs.get("host") == "127.0.0.1"
     assert kwargs.get("port") == 8080
+    client = served_app.test_client()
+    assert client.get("/", headers={"Host": "localhost:8080"}).status_code == 200
+    assert client.get("/", headers={"Host": "rebind.example.invalid:8080"}).status_code == 400
 
     # Recordings root was created idempotently under XDG state dir.
     assert (tmp_path / ".local" / "state" / "cctv-client" / "recordings").is_dir()
@@ -2041,17 +2069,20 @@ def test_build_camera_registry_injects_rtsp_credentials_from_environ() -> None:
             "cameras": [
                 {"id": "cam-1", "rtsp_url": "rtsp://192.168.88.89:554/live"},
                 {"id": "cam-2", "rtsp_url": "rtsp://u:p@192.168.88.90:554/live"},
+                {"id": "cam-3", "rtsp_url": "rtsp://203.0.113.9:554/live"},
             ]
         }
     )
     environ = {"RTSP_DEFAULT_USER": "admin", "RTSP_DEFAULT_PASS": "Dummy#Pass12"}
 
-    registry = build_camera_registry(response, environ)
+    registry = build_camera_registry(response, environ, {"192.168.88.89", "192.168.88.90"})
 
     # Bare url → creds injected; the '#'-leading password is percent-encoded.
     assert registry["cam-1"].rtsp_url == "rtsp://admin:Dummy%23Pass12@192.168.88.89:554/live"
     # Already-credentialed url is left as-is.
     assert registry["cam-2"].rtsp_url == "rtsp://u:p@192.168.88.90:554/live"
+    # A host discovery never found gets no default pair (snapshot poller, lead 10).
+    assert registry["cam-3"].rtsp_url == "rtsp://203.0.113.9:554/live"
 
 
 def test_build_camera_registry_without_environ_leaves_urls_bare() -> None:
@@ -2676,3 +2707,128 @@ def test_the_annotation_poller_runs_only_where_the_installer_set_both_directorie
     assert build({}) is None
     assert build(one) is None
     assert isinstance(build(dirs), AnnotationPoller)
+
+
+# ----- Camera passwords stay on the box's camera LAN (audit 2026-12, leads 10, 13, 14) -----
+
+
+class _SessionPlatform:
+    """Duck-typed platform client for one session; records what was pushed."""
+
+    def __init__(self, cameras: list[dict]) -> None:
+        self.cameras = cameras
+        self.pushed: list[dict] = []
+
+    def register(self, **_kwargs: object) -> object:
+        return SimpleNamespace(settings=None)
+
+    def push_cameras(self, payload: list[dict]) -> None:
+        self.pushed.extend(payload)
+
+    def heartbeat(self, **_kwargs: object) -> object:
+        from client_agent.platform import HeartbeatResponse
+
+        return HeartbeatResponse(config={"cameras": self.cameras})
+
+
+def test_platform_session_gives_the_default_pair_only_to_cameras_discovery_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production set-up keeps recording: the white-label cameras the path
+    probe found at 192.168.88.x get the default pair. A camera whose URL the
+    tenant pointed at another host gets none (lead 10)."""
+    from client_agent import discovery
+    from client_agent.appliance import run_platform_session
+    from client_agent.discovery import DiscoveredCamera
+
+    monkeypatch.setattr(discovery, "_local_ipv4_subnet", lambda: "192.168.88.0/24")
+    probed = DiscoveredCamera(
+        ip="192.168.88.85",
+        port=554,
+        vendor="Generic IP camera (RTSP-probed)",
+        model="",
+        rtsp_url="rtsp://192.168.88.85:554/unicast/c1/s0/live",
+        discovery_method="rtsp-probe",
+    )
+    platform = _SessionPlatform(
+        [
+            {"id": "parking", "enabled": True, "rtsp_url": probed.rtsp_url},
+            {"id": "moved", "enabled": True, "rtsp_url": "rtsp://203.0.113.9:554/live"},
+        ]
+    )
+    started: dict[str, str] = {}
+
+    def recorder_factory() -> object:
+        rec = MagicMock()
+        rec.start.side_effect = lambda url, duration_s, camera_id: started.update({camera_id: url})
+        return rec
+
+    camera_hosts: set[str] = set()
+    run_platform_session(
+        platform_client=platform,  # type: ignore[arg-type]
+        discover_fn=lambda: [probed],
+        recorder_factory=recorder_factory,
+        environ={"RTSP_DEFAULT_USER": "admin", "RTSP_DEFAULT_PASS": "dummy-default"},
+        camera_hosts=camera_hosts,
+    )
+
+    assert started["parking"] == "rtsp://admin:dummy-default@192.168.88.85:554/unicast/c1/s0/live"
+    assert started["moved"] == "rtsp://203.0.113.9:554/live"
+    assert camera_hosts == {"192.168.88.85"}
+
+
+def test_cameras_reach_the_platform_without_passwords() -> None:
+    """Lead 13: a Stage-2 vendor template embeds the camera password in rtsp_url,
+    and some ONVIF firmwares return userinfo in the snapshot URI. The platform
+    stored and rendered both. The box re-attaches passwords itself when it opens
+    a stream, so nothing pushed carries them."""
+    from client_agent.appliance import _camera_to_push_dict
+    from client_agent.discovery import DiscoveredCamera
+
+    body = _camera_to_push_dict(
+        DiscoveredCamera(
+            ip="192.168.88.30",
+            port=554,
+            vendor="Hikvision",
+            model="",
+            rtsp_url="rtsp://admin:dummy-default@192.168.88.30:554/Streaming/Channels/101",
+            snapshot_url="http://admin:dummy-default@192.168.88.30/ISAPI/Streaming/channels/101/picture",
+            discovery_method="rtsp-scan",
+        )
+    )
+
+    assert body["rtsp_url"] == "rtsp://192.168.88.30:554/Streaming/Channels/101"
+    assert body["model_info"]["snapshot_url"] == (
+        "http://192.168.88.30/ISAPI/Streaming/channels/101/picture"
+    )
+
+
+def test_recorder_death_log_carries_no_camera_password(caplog) -> None:
+    """Lead 14: ffmpeg's stderr echoes the input URL, which carries the password
+    the box injected, and the respawn warning logged it to the journal."""
+    import logging
+
+    from client_agent.appliance import reconcile_recorders
+    from client_agent.recorder import RecorderStatus
+
+    class DeadHandle:
+        def is_running(self) -> bool:
+            return False
+
+        def status(self) -> RecorderStatus:
+            return RecorderStatus(
+                state="failed",
+                job_id="job-1",
+                message="rtsp://admin:dummy-default@192.168.88.85:554/live: 401 Unauthorized",
+            )
+
+    with caplog.at_level(logging.WARNING, logger="client_agent.appliance"):
+        reconcile_recorders(
+            [{"id": "cam-1", "enabled": True, "rtsp_url": "rtsp://192.168.88.85:554/live"}],
+            active={"cam-1": DeadHandle()},
+            spawn=lambda cam: object(),
+            stop=lambda h: None,
+        )
+
+    assert "401 Unauthorized" in caplog.text
+    assert "dummy-default" not in caplog.text

@@ -7,12 +7,13 @@
 #
 # Layout it sets up:
 #
-#     /opt/cctv-client/            venv (python + deps + client_agent code)
+#     /opt/cctv-client/            venv (python + deps + client_agent code), root's
+#     /opt/cctv-client/.{local,config,ssh,cache}  cctv's (recordings in .local/state)
 #     /etc/cctv-client/cameras.env  RTSP creds (chmod 600, seeded from .example)
 #     /etc/cctv-client/platform.env GPU Exchange platform creds, optional
 #                                   (chmod 600, seeded from .example, #26)
 #     /etc/systemd/system/cctv-client.service
-#     user `cctv`                  unprivileged owner of /opt/cctv-client
+#     user `cctv`                  unprivileged, home /opt/cctv-client
 #
 # Idempotent: every step guards on existing state, so a second run only
 # fixes drift (re-syncing deps, re-installing the unit) and leaves operator
@@ -48,7 +49,16 @@ else
 fi
 
 # 2. Venv — created once; later runs reuse it so operator edits to
-#    site-packages or pinned deps survive a re-run.
+#    site-packages or pinned deps survive a re-run. Root runs its python and
+#    pip below, so a venv cctv could write (older installs chowned it all to
+#    cctv) is rebuilt first. Its dot-directories are cctv's home and stay.
+if [[ -d "$VENV" && -n "$(find "$VENV" -path "$VENV/.*" -prune -o ! -user root -print -quit)" ]]; then
+    log "venv at $VENV is writable by cctv, rebuilding it as root's"
+    # Taken back first, so cctv cannot add entries while the rest goes.
+    chown root:root "$VENV"
+    chmod 0755 "$VENV"
+    find "$VENV" -mindepth 1 -maxdepth 1 ! -name '.*' -exec rm -rf {} +
+fi
 if [[ ! -d "$VENV/bin" ]]; then
     log "creating venv at $VENV"
     python3 -m venv "$VENV"
@@ -124,11 +134,14 @@ CONTENT_HASH = "$BUILD_HASH"
 EOF
 log "build: ${BUILD_COMMIT:0:7} (dirty=$BUILD_DIRTY)"
 
-# 5. Ownership — root owns config, cctv owns the venv (so logs / cache
-#    writes by the runtime user succeed). Runs after the build record so the
-#    generated file inherits cctv ownership with everything else, rather than
-#    staying root-owned inside a cctv-owned tree.
-chown -R cctv:cctv "$VENV"
+# 5. cctv's home is the venv root, but it writes only its own directories
+#    there: recordings and the buffer in .local/state, the shipping key in
+#    .ssh, library caches in .cache. Created only when absent: an existing one
+#    is already cctv's, possibly a link, and root's chown would follow it.
+for dir in .local .config .ssh .cache; do
+    [[ -e "$VENV/$dir" || -L "$VENV/$dir" ]] ||
+        install -d -o cctv -g cctv -m 0700 "$VENV/$dir"
+done
 
 # 6. /etc/cctv-client — directory 0750 root:cctv and env files 0640 root:cctv
 #    keep the RTSP and platform secrets readable by root and the cctv service

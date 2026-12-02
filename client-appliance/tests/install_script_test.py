@@ -220,19 +220,32 @@ def test_build_hash_comes_from_the_package_not_bash() -> None:
         )
 
 
-def test_build_record_written_after_copy_and_before_chown() -> None:
-    """Order is doubly load-bearing here. After the copy, so the hash covers
-    the files as installed; before ``chown -R cctv:cctv``, so the generated
-    file inherits the same ownership as the rest of the venv instead of
-    staying root-owned — a root-owned file inside a cctv-owned tree is the
-    kind of drift nobody notices until a later reinstall fails."""
+def test_build_record_written_after_copy() -> None:
+    """After the copy, so the hash covers the files as installed."""
     text = INSTALL.read_text()
     copy_at = text.find('cp -R "$REPO_ROOT/client-agent/client_agent"')
     record_at = text.find("_build_info.py")
-    chown_at = text.find("chown -R cctv:cctv")
-    assert copy_at != -1 and record_at != -1 and chown_at != -1
+    assert copy_at != -1 and record_at != -1
     assert copy_at < record_at, "build record must be written after the source copy"
-    assert record_at < chown_at, "build record must be written before the chown"
+
+
+def test_root_never_runs_code_cctv_can_write() -> None:
+    """Audit 2026-12, lead 3: the venv was chowned to cctv, and every re-run of
+    this script ran that venv's python and pip as root, so anything cctv put in
+    bin/ or site-packages ran as uid 0. The venv stays root's: no recursive chown
+    to cctv, a tree cctv could write is rebuilt before root first runs it, and
+    cctv gets only its own dot-directories, created when absent (an existing one
+    may be cctv's link, which a root chown would follow)."""
+    text = INSTALL.read_text()
+    assert not re.search(r"chown\s+-R\s+cctv", text), "the venv must not be handed to cctv"
+    guard_at = text.find("! -user root")
+    first_run_at = text.find('"$VENV/bin/')
+    assert guard_at != -1 and first_run_at != -1
+    assert guard_at < first_run_at, "ownership check must come before root runs the venv"
+    assert re.search(
+        r'\[\[ -e "\$VENV/\$\w+" \|\| -L "\$VENV/\$\w+" \]\] \|\|\s+install -d -o cctv -g cctv',
+        text,
+    ), "cctv's directories must be created only when absent"
 
 
 def test_git_call_tolerates_root_running_on_a_foreign_checkout() -> None:

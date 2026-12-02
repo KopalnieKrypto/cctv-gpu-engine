@@ -17,6 +17,7 @@ on a physical camera in the operator's LAN (issue #21 acceptance #7).
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import subprocess
@@ -128,8 +129,10 @@ def _ip_to_env_suffix(ip: str) -> str:
     return ip.replace(".", "_").replace(":", "_")
 
 
-def resolve_camera_credentials(ip: str, env: Mapping[str, str]) -> tuple[str, str] | None:
-    """Per-IP override → ``RTSP_DEFAULT_*`` → ``None``.
+def resolve_camera_credentials(
+    ip: str, env: Mapping[str, str], *, default_ok: bool
+) -> tuple[str, str] | None:
+    """Per-IP override → ``RTSP_DEFAULT_*`` (only when ``default_ok``) → ``None``.
 
     Env layout (issue #21 / Phase 2):
 
@@ -138,6 +141,11 @@ def resolve_camera_credentials(ip: str, env: Mapping[str, str]) -> tuple[str, st
     * ``RTSP_CAM_<sanitized_ip>_USER`` + ``..._PASS`` — override for one
       camera. Sanitisation: dots and colons → underscores.
 
+    The default pair is the site's shared camera password, so ``default_ok``
+    is the caller's word that ``ip`` is a camera on the box's own LAN (audit
+    2026-12, leads 10-12). Only an IP literal gets any pair: the sanitised key
+    of a host *named* ``192_168_50_2`` would be 192.168.50.2's.
+
     A half-configured pair (only USER, only PASS) collapses to ``None``
     instead of silently sending blank credentials to the camera. The
     caller (ONVIF enrich, RTSP template builder) treats ``None`` as
@@ -145,16 +153,42 @@ def resolve_camera_credentials(ip: str, env: Mapping[str, str]) -> tuple[str, st
     discovery still produces a useful row even when the operator hasn't
     populated the env yet.
     """
-    suffix = _ip_to_env_suffix(ip)
+    try:
+        suffix = _ip_to_env_suffix(str(ipaddress.ip_address(ip)))
+    except ValueError:
+        return None
     user = env.get(f"RTSP_CAM_{suffix}_USER")
     password = env.get(f"RTSP_CAM_{suffix}_PASS")
     if user and password:
         return (user, password)
+    if not default_ok:
+        return None
     user = env.get("RTSP_DEFAULT_USER")
     password = env.get("RTSP_DEFAULT_PASS")
     if user and password:
         return (user, password)
     return None
+
+
+def on_camera_lan(ip: str) -> bool:
+    """``ip`` is a private address on the box's own camera LAN.
+
+    shortcut: the camera LAN is the default route's /24, the subnet Stage 2
+    scans; cameras on another interface or subnet need RTSP_CAM_<ip>_* pairs.
+    """
+    lan = _local_ipv4_subnet()
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return lan is not None and addr.is_private and addr in ipaddress.ip_network(lan)
+
+
+def lan_camera_credentials(env: Mapping[str, str]) -> CredentialsResolver:
+    """The resolver discovery uses: the default pair only for an address on the
+    box's own LAN. A WS-Discovery answer names any host it likes (lead 11)."""
+    snapshot = dict(env)
+    return lambda ip: resolve_camera_credentials(ip, snapshot, default_ok=on_camera_lan(ip))
 
 
 _VENDOR_FINGERPRINTS = (
@@ -611,9 +645,10 @@ def _rtsp_options_server(ip: str, port: int, timeout: float) -> str | None:
     """Send an RTSP OPTIONS request and return the ``Server:`` header value.
 
     Pure socket — RTSP is line-oriented, no library needed. Returns
-    ``None`` on connection failure or absent header. Servers identify
-    themselves here even before auth (OPTIONS is auth-free in nearly all
-    RTSP implementations), which is exactly what we want for vendor
+    ``None`` when nothing answers as an RTSP server (the scan then treats the
+    host as no camera), ``""`` for an RTSP reply without the header. Servers
+    identify themselves here even before auth (OPTIONS is auth-free in nearly
+    all RTSP implementations), which is exactly what we want for vendor
     fingerprinting in Stage 2."""
     import socket as _socket
 
@@ -632,10 +667,12 @@ def _rtsp_options_server(ip: str, port: int, timeout: float) -> str | None:
         return None
     finally:
         s.close()
+    if not data.startswith("RTSP/"):
+        return None
     for line in data.splitlines():
         if line.lower().startswith("server:"):
             return line.split(":", 1)[1].strip()
-    return None
+    return ""
 
 
 def _build_rtsp_scan_camera(
@@ -1042,6 +1079,10 @@ def make_real_rtsp_scan(
             # port heuristics. Real Hikvision cameras strip the Server header,
             # so the port-based fallback is what actually labels them.
             server = _rtsp_options_server(ip, 554, per_host_options_timeout)
+            if server is None:
+                # Port 554 open but no RTSP answer: no camera, so no row and no
+                # password through the path probe (audit 2026-12, lead 12).
+                continue
             vendor = identify_vendor_from_rtsp_options(server)
             if vendor == "Unknown":
                 vendor = guess_vendor_from_open_ports(open_ports)

@@ -9,7 +9,7 @@
 #   check 2  the unit stuck in a restart loop
 #   check 3  the unit will not survive a reboot (enabled + linger)
 #   check 4  deployed code does not match the checkout (or was hand-patched)
-#   check 5  ufw is off, so the client LAN reaches the panel (:8080, no login)
+#   check 5  ufw is off, so the client LAN reaches SSH and every other listener
 #   check 6  sshd accepts passwords
 #   check 7  zone-annotator is not the commit, or its files not the tree, in zone-annotator.pin
 #   check 8  zone-annotator is down, or listens beyond 127.0.0.1:8713
@@ -20,6 +20,7 @@
 #   check 12 the key packages ship with is missing, or not 0600 (gpu-exchange#300)
 #   check 13 the host key that shipping trusts is not cctv-vps's key pinned in the repo
 #   check 14 the name cctv-vps does not resolve to the address pinned with that key
+#   check 15 the panel (:8080, no login) listens beyond 127.0.0.1
 #
 # Checks 7-14 print one SKIP line on a box without zone-annotator. Their repair is a re-run of
 # install-annotator.sh, which is idempotent; this audit stays read-only for them too.
@@ -213,6 +214,8 @@ else
 fi
 printf 'SSH_PASSWORD_AUTH=%s\n' "$ssh_pa"
 printf 'SSH_UNREADABLE=%s\n' "$ssh_unreadable"
+# check 15. ss lists every user's listeners without root.
+printf 'PANEL_LISTEN=%s\n' "$(ss -ltnH 'sport = :8080' 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')"
 
 # zone-annotator and its tunnel (checks 7-11). The overrides exist for the tests only.
 za_release="$(readlink "${ZA_PREFIX:-/opt/zone-annotator}/current" 2>/dev/null)"
@@ -418,14 +421,14 @@ check_4() {
 
 # check 5 - the firewall is on.
 #
-# The panel binds 0.0.0.0:8080 with no login (live camera snapshots, discovery,
-# RTSP test). Only ufw keeps the client's LAN off it. On 2026-11-09 cameraboy
-# had ufw inactive while checks 1-4 were green.
+# Without it SSH and whatever else listens on the box face the whole client
+# LAN (the panel did until it moved to 127.0.0.1, check 15). On 2026-11-09
+# cameraboy had ufw inactive while checks 1-4 were green.
 check_5() {
   local host="$1" ufw="$2"
   case "$ufw" in
     yes) pass "$host" 5 "ufw enabled (rules not read: user.rules needs root)" ;;
-    no) fail "$host" 5 "ufw disabled - the panel on :8080 (no login, live snapshots) and SSH are open to the whole client LAN. Fix: sudo client-appliance/harden-appliance.sh \$(id -un)" ;;
+    no) fail "$host" 5 "ufw disabled - SSH and every other listener are open to the whole client LAN. Fix: sudo client-appliance/harden-appliance.sh \$(id -un)" ;;
     missing) fail "$host" 5 "ufw not installed - nothing filters the client LAN. Fix: sudo apt-get install ufw && sudo client-appliance/harden-appliance.sh \$(id -un)" ;;
     unreadable) warn "$host" 5 "cannot read ${UFW_CONF} without sudo. Check: sudo ufw status" ;;
     "") warn "$host" 5 "could not read ufw state (host unreachable?)" ;;
@@ -608,6 +611,24 @@ check_14() {
   pass "$host" 14 "cctv-vps resolves to the pinned $want"
 }
 
+# check 15 - the panel listens on localhost only. It has no login (live snapshots, discovery,
+# RTSP test); operators reach it with ssh -L 8080:localhost:8080. Wider is old code or a hand edit.
+check_15() {
+  local host="$1" listen="$2" addr wide=()
+  if [[ "$listen" == "unread" ]]; then
+    skip "$host" 15 "listeners on :8080 not read (host unreachable?)"
+    return
+  fi
+  for addr in $listen; do
+    [[ "$addr" == "127.0.0.1:8080" || "$addr" == "[::1]:8080" ]] || wide+=("$addr")
+  done
+  if [[ ${#wide[@]} -gt 0 ]]; then
+    fail "$host" 15 "the panel (no login) listens on ${wide[*]}, beyond localhost. Fix: git pull, re-run the installer, restart cctv-client"
+    return
+  fi
+  pass "$host" 15 "the panel listens on localhost only (${listen:-nothing on :8080})"
+}
+
 for host in "${HOSTS_ARG[@]}"; do
   PROC_COUNT=""; ACTIVE_STATE=""; SUB_STATE=""; N_RESTARTS=""; UNIT_ENABLED=""; LINGER=""
   ZA_COMMIT=""; ZA_TREE=""; ZA_LOAD=""; ZA_ACTIVE=""; ZA_LISTEN=""; ZA_IPAddressDeny=""; ZA_IPAddressAllow=""
@@ -616,7 +637,7 @@ for host in "${HOSTS_ARG[@]}"; do
   ZT_ACTIVE=""; ZT_TOKEN_MODE=""; ZT_TOKEN_OWNER=""; EGRESS_7844=""; ZA_DROP_KEY_MODE=""; ZA_DROP_HOSTS=""
   ZA_DROP_ADDR=""
   INSTALL_COMMIT=""; CHECKOUT_COMMIT=""; BUILD_MODIFIED=""
-  UFW_ENABLED=""; SSHD_STATE=""; SSH_PASSWORD_AUTH=""; SSH_UNREADABLE=""
+  UFW_ENABLED=""; SSHD_STATE=""; SSH_PASSWORD_AUTH=""; SSH_UNREADABLE=""; PANEL_LISTEN="unread"
   while IFS='=' read -r key value; do
     case "$key" in
       PROC_COUNT) PROC_COUNT="$value" ;;
@@ -632,6 +653,7 @@ for host in "${HOSTS_ARG[@]}"; do
       SSHD_STATE) SSHD_STATE="$value" ;;
       SSH_PASSWORD_AUTH) SSH_PASSWORD_AUTH="$value" ;;
       SSH_UNREADABLE) SSH_UNREADABLE="$value" ;;
+      PANEL_LISTEN) PANEL_LISTEN="${value% }" ;;
       ZA_COMMIT) ZA_COMMIT="$value" ;;
       ZA_TREE) ZA_TREE="$value" ;;
       ZA_LOAD) ZA_LOAD="$value" ;;
@@ -688,6 +710,7 @@ for host in "${HOSTS_ARG[@]}"; do
       check_14 "$host" "$ZA_DROP_ADDR" \
         "$(tr -d '\r' <"$KNOWN_HOSTS_FILE" | awk '!/^#/ && NF { split($1, names, ","); print names[2]; exit }')"
   fi
+  [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "15" ]] && check_15 "$host" "$PANEL_LISTEN"
 done
 
 if [[ "$EXIT_FAIL" -eq 1 ]]; then exit 1; fi

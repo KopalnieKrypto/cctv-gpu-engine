@@ -32,9 +32,9 @@ from flask import Flask
 
 from client_agent.discovery import (
     discover_cameras,
+    lan_camera_credentials,
     make_real_rtsp_scan,
     make_real_tuya_scan,
-    resolve_camera_credentials,
 )
 from client_agent.recorder import BackgroundRecorder, Recorder
 from client_agent.snapshot import build_snapshot_grabber
@@ -65,6 +65,7 @@ def build_app(
     recordings_root: Path | None = None,
     camera_resolver: CameraResolverFn | None = None,
     managed_cameras_lister: ManagedCamerasFn | None = None,
+    panel_port: int | None = None,
 ) -> BuiltApp:
     """Construct the full client-agent Flask app from the given environment.
 
@@ -103,9 +104,9 @@ def build_app(
     # those creds — Stage 1 hands them to ``ONVIFCamera``, Stage 2 embeds
     # them in the RTSP URL templates. The resolver closes over a snapshot
     # of ``environ`` so a long-running process always sees the same creds
-    # it started with (no surprise reloads on /cameras/discover).
-    env_snapshot = dict(environ)
-    creds_resolver = lambda ip: resolve_camera_credentials(ip, env_snapshot)  # noqa: E731
+    # it started with (no surprise reloads on /cameras/discover), and gives
+    # the default pair only to addresses on the box's own LAN.
+    creds_resolver = lan_camera_credentials(environ)
     rtsp_scan = make_real_rtsp_scan(creds_resolver)
     # Stage 3 (issue #38): Tuya local broadcast — catches Setti+/Tapo/Tuya
     # IPCs that don't expose ONVIF and ship with RTSP disabled by default.
@@ -136,6 +137,7 @@ def build_app(
         camera_resolver=camera_resolver,
         snapshot_grabber=build_snapshot_grabber(),
         managed_cameras_lister=managed_cameras_lister,
+        panel_port=panel_port,
     )
 
     return BuiltApp(app=app, recordings_root=recordings_root, recorder=recorder)

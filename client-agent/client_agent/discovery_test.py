@@ -284,7 +284,7 @@ def test_resolve_credentials_returns_none_when_env_empty() -> None:
     RTSP URL without ``user:pass@``."""
     from client_agent.discovery import resolve_camera_credentials
 
-    assert resolve_camera_credentials("192.168.50.2", {}) is None
+    assert resolve_camera_credentials("192.168.50.2", {}, default_ok=True) is None
 
 
 def test_resolve_credentials_uses_default_when_no_per_ip_override() -> None:
@@ -294,7 +294,7 @@ def test_resolve_credentials_uses_default_when_no_per_ip_override() -> None:
     from client_agent.discovery import resolve_camera_credentials
 
     env = {"RTSP_DEFAULT_USER": "admin", "RTSP_DEFAULT_PASS": "Secret1!"}
-    assert resolve_camera_credentials("192.168.50.2", env) == ("admin", "Secret1!")
+    assert resolve_camera_credentials("192.168.50.2", env, default_ok=True) == ("admin", "Secret1!")
 
 
 def test_resolve_credentials_per_ip_overrides_default() -> None:
@@ -309,9 +309,15 @@ def test_resolve_credentials_per_ip_overrides_default() -> None:
         "RTSP_CAM_192_168_50_2_USER": "operator",
         "RTSP_CAM_192_168_50_2_PASS": "Special2#",
     }
-    assert resolve_camera_credentials("192.168.50.2", env) == ("operator", "Special2#")
+    assert resolve_camera_credentials("192.168.50.2", env, default_ok=True) == (
+        "operator",
+        "Special2#",
+    )
     # Other IPs still get the default.
-    assert resolve_camera_credentials("192.168.50.3", env) == ("admin", "Default1!")
+    assert resolve_camera_credentials("192.168.50.3", env, default_ok=True) == (
+        "admin",
+        "Default1!",
+    )
 
 
 def test_resolve_credentials_sanitizes_dots_to_underscores() -> None:
@@ -324,7 +330,7 @@ def test_resolve_credentials_sanitizes_dots_to_underscores() -> None:
         "RTSP_CAM_10_0_0_5_USER": "u",
         "RTSP_CAM_10_0_0_5_PASS": "p",
     }
-    assert resolve_camera_credentials("10.0.0.5", env) == ("u", "p")
+    assert resolve_camera_credentials("10.0.0.5", env, default_ok=True) == ("u", "p")
 
 
 def test_resolve_credentials_returns_none_when_only_user_or_only_pass() -> None:
@@ -334,8 +340,13 @@ def test_resolve_credentials_returns_none_when_only_user_or_only_pass() -> None:
     decide whether to attempt auth-less or skip."""
     from client_agent.discovery import resolve_camera_credentials
 
-    assert resolve_camera_credentials("10.0.0.1", {"RTSP_DEFAULT_USER": "admin"}) is None
-    assert resolve_camera_credentials("10.0.0.1", {"RTSP_DEFAULT_PASS": "x"}) is None
+    assert (
+        resolve_camera_credentials("10.0.0.1", {"RTSP_DEFAULT_USER": "admin"}, default_ok=True)
+        is None
+    )
+    assert (
+        resolve_camera_credentials("10.0.0.1", {"RTSP_DEFAULT_PASS": "x"}, default_ok=True) is None
+    )
 
 
 # ===== RTSP URL templates per vendor =====
@@ -1570,3 +1581,139 @@ def test_discover_cameras_probe_resolved_camera_flows_through_stage2() -> None:
     )
     assert cams == [resolved]
     assert cams[0].needs_manual_url is False
+
+
+# ===== Who gets the camera password (audit 2026-12, leads 11 and 12) =====
+#
+# The default pair (RTSP_DEFAULT_*) is the site's shared camera password. It
+# leaves the box only toward cameras on the box's own LAN; a per-IP pair goes to
+# exactly the IP the operator wrote it for. Dummy values only.
+
+_DEFAULT = ("admin", "dummy-default")
+_ENV = {
+    "RTSP_DEFAULT_USER": "admin",
+    "RTSP_DEFAULT_PASS": "dummy-default",
+    "RTSP_CAM_192_168_50_2_USER": "cam2",
+    "RTSP_CAM_192_168_50_2_PASS": "dummy-cam2",
+}
+
+
+def test_resolve_credentials_gives_the_default_pair_only_when_the_caller_allows_it() -> None:
+    from client_agent.discovery import resolve_camera_credentials
+
+    assert resolve_camera_credentials("192.168.88.85", _ENV, default_ok=True) == _DEFAULT
+    assert resolve_camera_credentials("192.168.88.85", _ENV, default_ok=False) is None
+    assert resolve_camera_credentials("192.168.50.2", _ENV, default_ok=False) == (
+        "cam2",
+        "dummy-cam2",
+    )
+
+
+def test_resolve_credentials_never_matches_a_name_to_a_camera_key() -> None:
+    """Env keys flatten dots to underscores, so an XAddr host named 192_168_50_2
+    picked the pair of 192.168.50.2. Only an IP literal selects a pair."""
+    from client_agent.discovery import resolve_camera_credentials
+
+    for host in ("192_168_50_2", "192.168.50_2", "camera.example"):
+        assert resolve_camera_credentials(host, _ENV, default_ok=True) is None, host
+
+
+def test_lan_resolver_keeps_the_default_pair_on_the_box_lan(monkeypatch) -> None:
+    from client_agent import discovery
+
+    monkeypatch.setattr(discovery, "_local_ipv4_subnet", lambda: "192.168.88.0/24")
+    resolve = discovery.lan_camera_credentials(_ENV)
+
+    # The production cameras.
+    assert resolve("192.168.88.85") == _DEFAULT
+    # Another subnet, the internet, the tailnet, a name.
+    for host in ("192.168.89.5", "203.0.113.7", "100.100.235.12", "cam.local"):
+        assert resolve(host) is None, host
+    # The operator's per-IP pair works wherever its camera sits.
+    assert resolve("192.168.50.2") == ("cam2", "dummy-cam2")
+
+
+def test_onvif_responder_off_the_lan_is_enriched_without_the_default_pair(monkeypatch) -> None:
+    """Lead 11: any WS-Discovery answer names its own XAddr host, and enrichment
+    sent the default pair there as WS-Security."""
+    from client_agent import discovery
+
+    monkeypatch.setattr(discovery, "_local_ipv4_subnet", lambda: "192.168.88.0/24")
+    seen: list[tuple[str, tuple[str, str] | None]] = []
+
+    discover_cameras(
+        probe_fn=lambda _t: [
+            ProbeMatch(ip="203.0.113.7", port=80, xaddr="http://203.0.113.7/onvif"),
+            ProbeMatch(ip="192.168.88.20", port=80, xaddr="http://192.168.88.20/onvif"),
+        ],
+        enrich_fn=lambda m, creds: seen.append((m.ip, creds)),
+        credentials_resolver=discovery.lan_camera_credentials(_ENV),
+    )
+
+    assert seen == [("203.0.113.7", None), ("192.168.88.20", _DEFAULT)]
+
+
+def test_rtsp_scan_gives_nothing_to_a_554_host_that_does_not_speak_rtsp(monkeypatch) -> None:
+    """Lead 12: any :554 listener without a vendor fingerprint got the default
+    pair from the path probe. A host must answer RTSP OPTIONS to count as a
+    camera; the production white-label cameras answer without a Server header."""
+    from client_agent import discovery
+
+    monkeypatch.setattr(
+        discovery,
+        "_scan_camera_ports",
+        lambda _subnet, _t: {"192.168.88.20": {554}, "192.168.88.85": {554}},
+    )
+    monkeypatch.setattr(
+        discovery,
+        "_rtsp_options_server",
+        lambda ip, _port, _t: None if ip == "192.168.88.20" else "",
+    )
+    probed: list[tuple[str, tuple[str, str] | None]] = []
+
+    def prober(ip: str, _port: int, creds: tuple[str, str] | None) -> str:
+        probed.append((ip, creds))
+        return "/unicast/c1/s0/live"
+
+    discovery.reset_rtsp_path_cache()
+    try:
+        cams = discovery.make_real_rtsp_scan(
+            lambda _ip: _DEFAULT, subnet="192.168.88.0/24", path_prober=prober
+        )(1.0)
+    finally:
+        discovery.reset_rtsp_path_cache()
+
+    assert probed == [("192.168.88.85", _DEFAULT)]
+    assert [(c.ip, c.discovery_method, c.rtsp_url) for c in cams] == [
+        ("192.168.88.85", "rtsp-probe", "rtsp://192.168.88.85:554/unicast/c1/s0/live")
+    ]
+
+
+def test_rtsp_options_tells_an_rtsp_server_from_any_other_listener() -> None:
+    """``None`` means not RTSP; an RTSP reply without a Server header is ``""``."""
+    import socket
+    import threading
+
+    from client_agent.discovery import _rtsp_options_server
+
+    def serve(reply: bytes) -> int:
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def answer() -> None:
+            conn, _ = srv.accept()
+            conn.recv(1024)
+            conn.sendall(reply)
+            conn.close()
+            srv.close()
+
+        threading.Thread(target=answer, daemon=True).start()
+        return srv.getsockname()[1]
+
+    no_server = serve(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n")
+    assert _rtsp_options_server("127.0.0.1", no_server, 2.0) == ""
+    named = serve(b"RTSP/1.0 401 Unauthorized\r\nServer: Hikvision-Webs\r\n\r\n")
+    assert _rtsp_options_server("127.0.0.1", named, 2.0) == "Hikvision-Webs"
+    http = serve(b"HTTP/1.1 400 Bad Request\r\nServer: nginx\r\n\r\n")
+    assert _rtsp_options_server("127.0.0.1", http, 2.0) is None

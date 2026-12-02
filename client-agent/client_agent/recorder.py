@@ -31,6 +31,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from client_agent.discovery import scrub_url_credentials
+
 logger = logging.getLogger(__name__)
 
 
@@ -487,14 +489,17 @@ class BackgroundRecorder:
                 logger.warning(
                     "recorder thread for camera_id=%s url=%s exited with exception: %s",
                     camera_id,
-                    url[:64],
-                    exc,
+                    safe_url[:64],
+                    scrub_url_credentials(str(exc)),
                 )
 
+        # The URL carries the camera password the box injected; logs and the
+        # thread name get it without (audit 2026-12, lead 14).
+        safe_url = scrub_url_credentials(url)
         thread = threading.Thread(
             target=_target,
             daemon=True,
-            name=f"recorder-{url[:32]}",
+            name=f"recorder-{safe_url[:32]}",
         )
         self._thread = thread
         thread.start()
