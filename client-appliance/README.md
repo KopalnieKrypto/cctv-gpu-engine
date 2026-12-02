@@ -96,16 +96,19 @@ sudo nano /etc/cctv-client/platform.env   # PLATFORM_URL + APPLIANCE_TOKEN (tryb
 sudo systemctl restart cctv-client
 ```
 
-UI dostępne na `http://<adres-tailscale>:8080/` (po zabezpieczeniu niżej
-tylko przez Tailscale).
+Panel nie ma logowania, więc słucha tylko na `127.0.0.1:8080`. Otwierasz go
+tunelem SSH: `ssh -L 8080:localhost:8080 <box>`, potem w przeglądarce
+`http://localhost:8080/`. Lokalny port musi być 8080: panel odrzuca żądania z
+nagłówkiem Host innym niż `localhost`, `127.0.0.1` albo `[::1]` z portem 8080
+(ochrona przed DNS rebinding). Wynik sprawdza `audit-appliance.sh` (check 15).
 
 `install.sh` jest idempotentny — możesz go uruchomić ponownie po pull-u
 nowej wersji repo i nie nadpisze plików w `/etc/cctv-client/`.
 
 ### Zabezpieczenie nowego boxa: `harden-appliance.sh` (każdy layout)
 
-Panel na `0.0.0.0:8080` nie ma logowania (podgląd kamer na żywo, discovery,
-test RTSP), więc przed oddaniem boxa klientowi zamknij go przed siecią LAN.
+Panel słucha tylko na localhost, ale SSH i reszta usług boxa nie, więc przed
+oddaniem boxa klientowi zamknij go przed siecią LAN.
 Wymaga sudo, działającego Tailscale i klucza w `~/.ssh/authorized_keys`
 użytkownika appliance; bez któregoś z nich skrypt niczego nie zmienia:
 
@@ -404,7 +407,7 @@ site-packages, był installer. Dwa ciche sposoby, żeby to przestało być prawd
 Oba warianty wystąpiły na `cameraboy` 2026-07-20; drugi był niewykryty przez
 trzy dni.
 
-**check 5 — ufw wyłączony.** Panel :8080 bez logowania i SSH są wtedy otwarte
+**check 5 — ufw wyłączony.** SSH i pozostałe usługi boxa są wtedy otwarte
 dla całego LAN-u klienta. Audyt czyta `ENABLED` z `/etc/ufw/ufw.conf` (bez
 sudo); samych reguł nie widzi, bo `user.rules` czyta tylko root.
 
@@ -435,6 +438,10 @@ zielonych check 1-4.
 Box bez zone-annotatora dostaje jedną linię SKIP i nie zmienia kodu wyjścia.
 Naprawa 7–10 i 12–14 to ponowny `install-annotator.sh`. Przy 11 trzeba otworzyć port
 u klienta.
+
+**check 15 — panel słucha szerzej niż localhost.** Panel bez logowania ma słuchać
+tylko na `127.0.0.1:8080` (wejście tunelem SSH). Adres `0.0.0.0` albo adres LAN-u
+znaczy stary kod albo ręczną zmianę; naprawa to `git pull` i ponowny installer.
 
 Incydenty źródłowe. **check 1 + 2** (cameraboy, 2026-07-17 → 20): stray proces
 z `nohup` trzymał :8080, unit crash-loopował **4484 razy**, a box obsługiwał
@@ -478,9 +485,10 @@ do własnej komendy zdalnej i każdy box raportuje jeden fantomowy proces.
 
 ### UI nieosiągalne na :8080
 
-- **Firewall (UFW)**: po `harden-appliance.sh` UI jest osiągalne tylko przez
-  adres Tailscale, także z tego samego LAN-u. Nie otwieraj `8080/tcp` dla
-  LAN-u: panel nie ma logowania.
+- **Tunel SSH**: panel słucha tylko na `127.0.0.1:8080`, więc wchodzisz
+  `ssh -L 8080:localhost:8080 <box>` i `http://localhost:8080/`. Adres boxa
+  albo inny lokalny port w przeglądarce daje 400 (nagłówek Host). Nie otwieraj
+  `8080/tcp` w firewallu (UFW): panel nie ma logowania.
 - **Service nie wstał**: `systemctl status cctv-client` i
   `journalctl -u cctv-client -n 100`. W trybie platformowym częsta
   przyczyna to zła wartość jednego z runtime tunables w `platform.env`:
@@ -489,8 +497,6 @@ do własnej komendy zdalnej i każdy box raportuje jeden fantomowy proces.
   niecałkowita lub `≤ 0` → boot validation fails fast). Brak `PLATFORM_URL`/
   `APPLIANCE_TOKEN` nie wywala unit-a — appliance auto-fallbackuje do
   trybu standalone.
-- **Bind na 0.0.0.0**: appliance bindu je do `0.0.0.0:8080` — jeśli mini-PC
-  ma kilka interfejsów (np. WiFi + LAN), UI będzie na każdym z nich.
 
 ### Nagrywanie się rozjeżdża / 401 Unauthorized
 
@@ -515,7 +521,8 @@ site'u, zmierz ten runbook na reprezentatywnym urządzeniu.
 3. `sudo /opt/src/cctv-gpu-engine/client-appliance/install.sh`.
 4. Edytuj `/etc/cctv-client/cameras.env` (default RTSP user/pass; opcjonalnie
    `platform.env` dla trybu platformowego), `sudo systemctl restart cctv-client`.
-5. W przeglądarce: `http://<ip>:8080/` → "Wykryj kamery" → wybierz
+5. Przez tunel `ssh -L 8080:localhost:8080 <box>` w przeglądarce
+   `http://localhost:8080/` → "Wykryj kamery" → wybierz
    kamerę → wykonaj krótki test nagrania → sprawdź nagrany chunk w lokalnym buforze
    (recorder jest buffer-only; w trybie platformowym chunk trafia do R2
    przez presigned URL).

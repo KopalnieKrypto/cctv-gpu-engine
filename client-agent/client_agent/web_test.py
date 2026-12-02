@@ -1929,3 +1929,73 @@ def test_get_cameras_managed_without_lister_returns_404() -> None:
     resp = app.test_client().get("/cameras/managed")
 
     assert resp.status_code == 404
+
+
+# ===== Panel reachable only as localhost (audit 2026-12, leads 8, 9, 28) =====
+
+
+def _panel(**kwargs: Any):
+    app = create_app(
+        None,
+        recorder=FakeRecorder(),
+        managed_cameras_lister=lambda: [],
+        panel_port=8080,
+        **kwargs,
+    )
+    app.config["TESTING"] = True
+    return app.test_client()
+
+
+def test_panel_answers_its_own_localhost_names() -> None:
+    """Operators reach the panel through ``ssh -L 8080:localhost:8080``, so the
+    browser sends one of these Host headers."""
+    client = _panel()
+    for host in ("localhost:8080", "127.0.0.1:8080", "[::1]:8080", "LOCALHOST:8080"):
+        assert client.get("/cameras/managed", headers={"Host": host}).status_code == 200, host
+
+
+def test_panel_refuses_a_foreign_host_header() -> None:
+    """DNS rebinding: a page whose name now points at the box sends its own name
+    as Host. Same for the box's LAN or tailnet address, and for another port."""
+    client = _panel()
+    for host in (
+        "rebind.example.invalid:8080",
+        "192.168.88.96:8080",
+        "localhost:9000",
+        "localhost",
+    ):
+        resp = client.get("/cameras/managed", headers={"Host": host})
+        assert resp.status_code == 400, host
+
+
+def test_discovery_list_builds_device_strings_as_text_not_html() -> None:
+    """Lead 9: ONVIF Manufacturer/Model/StreamUri and Tuya productKey come from
+    LAN devices; put into innerHTML, ``<img onerror=...>`` ran in the panel. The
+    script must build those nodes with textContent, so no innerHTML at all."""
+    app, _, _ = _make_app_with_recorder()
+    body = app.test_client().get("/").get_data(as_text=True)
+
+    assert "innerHTML" not in body
+    assert "textContent" in body
+
+
+def test_snapshot_404_does_not_reflect_camera_id_as_html() -> None:
+    """Lead 28: the 404 named the camera_id from the URL in a text/html body, so a
+    link from any page ran script on the panel's origin."""
+    from client_agent.web import CameraSnapshotSource
+
+    def resolver(_camera_id: str) -> CameraSnapshotSource | None:
+        return None
+
+    app = create_app(
+        None,
+        recorder=FakeRecorder(),
+        camera_resolver=resolver,
+        snapshot_grabber=lambda _u, _t, _v: b"\xff\xd8",
+    )
+    app.config["TESTING"] = True
+
+    resp = app.test_client().get("/cameras/%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E/snapshot")
+
+    assert resp.status_code == 404
+    assert resp.mimetype == "text/plain"

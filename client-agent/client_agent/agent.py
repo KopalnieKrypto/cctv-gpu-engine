@@ -65,6 +65,7 @@ def build_app(
     recordings_root: Path | None = None,
     camera_resolver: CameraResolverFn | None = None,
     managed_cameras_lister: ManagedCamerasFn | None = None,
+    panel_port: int | None = None,
 ) -> BuiltApp:
     """Construct the full client-agent Flask app from the given environment.
 
@@ -136,6 +137,7 @@ def build_app(
         camera_resolver=camera_resolver,
         snapshot_grabber=build_snapshot_grabber(),
         managed_cameras_lister=managed_cameras_lister,
+        panel_port=panel_port,
     )
 
     return BuiltApp(app=app, recordings_root=recordings_root, recorder=recorder)

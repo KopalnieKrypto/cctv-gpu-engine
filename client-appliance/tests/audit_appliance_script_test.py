@@ -72,13 +72,15 @@ def _blob(
     sshd: str = "present",
     ssh_password: str = "no",
     ssh_unreadable: str = "",
+    panel_listen: str = "127.0.0.1:8080",
 ) -> str:
     return (
         f"PROC_COUNT={procs}\nACTIVE_STATE={active}\nSUB_STATE={sub}\n"
         f"N_RESTARTS={restarts}\nUNIT_ENABLED={enabled}\nLINGER={linger}\n"
         f"INSTALL_COMMIT={install_commit}\nCHECKOUT_COMMIT={checkout_commit}\n"
         f"BUILD_MODIFIED={modified}\nUFW_ENABLED={ufw}\nSSHD_STATE={sshd}\n"
-        f"SSH_PASSWORD_AUTH={ssh_password}\nSSH_UNREADABLE={ssh_unreadable}"
+        f"SSH_PASSWORD_AUTH={ssh_password}\nSSH_UNREADABLE={ssh_unreadable}\n"
+        f"PANEL_LISTEN={panel_listen}"
     )
 
 
@@ -295,11 +297,16 @@ def test_multiple_hosts_are_all_audited(tmp_path: Path) -> None:
     assert "boxb" in result.stdout
 
 
-def _stubbed_probe_ssh(tmp_path: Path) -> Path:
+def _stubbed_probe_ssh(tmp_path: Path, panel: str = "127.0.0.1:8080") -> Path:
     """A fake ssh that *executes* the received remote script against stubbed
-    pgrep/systemctl/loginctl/id/git and a fake $HOME laid out like a healthy box."""
+    pgrep/systemctl/loginctl/id/git/ss and a fake $HOME laid out like a healthy box."""
     stub = tmp_path / "bin"
     stub.mkdir()
+    # The test host's own listeners must not decide check 15.
+    (stub / "ss").write_text(
+        f'#!/usr/bin/env bash\n[[ "$*" == *":8080"* ]] && echo "LISTEN 0 2048 {panel} 0.0.0.0:*"\n'
+        "exit 0\n"
+    )
 
     # A fake $HOME so the probe's layout detection (venv + checkout) has
     # something to find, without touching the real one. This also makes the
@@ -351,6 +358,7 @@ def _run_probe(
     sshd_main: str = "Include sshd_config.d/*.conf\nKbdInteractiveAuthentication no\n",
     dropins: dict[str, str] | None = None,
     unreadable: tuple[str, ...] = (),
+    panel: str = "127.0.0.1:8080",
 ) -> subprocess.CompletedProcess[str]:
     """Run the real probe against a fake /etc (ufw.conf + sshd_config and its
     drop-ins). Default is a hardened box: ufw on, key-only drop-in."""
@@ -373,7 +381,7 @@ def _run_probe(
         text=True,
         env={
             "PATH": "/usr/bin:/bin:/usr/local/bin",
-            "SSH": str(_stubbed_probe_ssh(tmp_path)),
+            "SSH": str(_stubbed_probe_ssh(tmp_path, panel)),
             "UFW_CONF": str(etc / "ufw" / "ufw.conf"),
             "SSHD_CONFIG": str(etc / "ssh" / "sshd_config"),
         },
@@ -587,3 +595,33 @@ def test_probe_unreadable_dropin_warns(tmp_path: Path) -> None:
     )
     assert _line(result.stdout, 6).startswith("WARN"), result.stdout
     assert "05-secret.conf" in _line(result.stdout, 6)
+
+
+# check 15 - the panel listens on localhost only.
+#
+# Audit 2026-12 (leads 6-8): the panel has no login and listened on 0.0.0.0:8080,
+# kept off the client LAN only by ufw. It now binds 127.0.0.1 and operators use
+# an SSH tunnel; this catches a box still running the old code or a hand edit.
+
+
+def test_panel_on_localhost_passes_check_15(tmp_path: Path) -> None:
+    result = _run(tmp_path, _blob())
+    assert result.returncode == EXIT_PASS, result.stdout
+    assert _line(result.stdout, 15).startswith("PASS")
+
+
+@pytest.mark.parametrize(
+    "listen", ["0.0.0.0:8080", "*:8080", "[::]:8080", "127.0.0.1:8080 192.168.88.96:8080"]
+)
+def test_panel_beyond_localhost_fails_and_names_the_address(tmp_path: Path, listen: str) -> None:
+    result = _run(tmp_path, _blob(panel_listen=listen))
+    assert result.returncode == EXIT_FAIL
+    line = _line(result.stdout, 15)
+    assert line.startswith("FAIL"), result.stdout
+    assert listen.split()[-1] in line
+
+
+def test_probe_reads_the_panel_listener(tmp_path: Path) -> None:
+    assert _line(_run_probe(tmp_path / "local").stdout, 15).startswith("PASS")
+    wide = _run_probe(tmp_path / "wide", panel="0.0.0.0:8080")
+    assert _line(wide.stdout, 15).startswith("FAIL"), wide.stdout

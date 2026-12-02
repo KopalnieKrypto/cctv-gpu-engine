@@ -3,9 +3,10 @@
 #
 # Usage: sudo client-appliance/harden-appliance.sh <appliance-user>
 #
-# The panel binds 0.0.0.0:8080 with no login (live camera snapshots, discovery,
-# RTSP test), so only the host firewall keeps the client's LAN off it. This is
-# the root half that install-user.sh cannot do:
+# The panel (no login) listens on 127.0.0.1:8080 only and opens no port here;
+# operators reach it with ssh -L 8080:localhost:8080. The firewall keeps the
+# client's LAN off SSH and everything else. This is the root half that
+# install-user.sh cannot do:
 #
 #   ufw   deny incoming except tailscale0, Tailscale's direct-path UDP 41641 and
 #         the LAN replies discovery needs (ONVIF from port 3702, Tuya to 6666-6667)

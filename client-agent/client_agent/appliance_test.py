@@ -285,7 +285,9 @@ def test_main_serves_built_app_on_8080_via_waitress(
     3. Builds the Flask app via the shared ``build_app`` helper — the
        same one Docker uses, so a regression that broke it would fail
        both entrypoints.
-    4. Hands the app to ``waitress.serve(host=0.0.0.0, port=8080)``.
+    4. Hands the app to ``waitress.serve(host=127.0.0.1, port=8080)``: the panel
+       has no login, so operators reach it only through an SSH tunnel, and it
+       answers only to the Host names that tunnel produces (DNS rebinding).
 
     We mock ``waitress.serve`` (boundary — would otherwise bind a real
     socket). ``build_app`` no longer touches R2 (#29), so nothing else needs
@@ -326,8 +328,11 @@ def test_main_serves_built_app_on_8080_via_waitress(
     from flask import Flask
 
     assert isinstance(served_app, Flask)
-    assert kwargs.get("host") == "0.0.0.0"
+    assert kwargs.get("host") == "127.0.0.1"
     assert kwargs.get("port") == 8080
+    client = served_app.test_client()
+    assert client.get("/", headers={"Host": "localhost:8080"}).status_code == 200
+    assert client.get("/", headers={"Host": "rebind.example.invalid:8080"}).status_code == 400
 
     # Recordings root was created idempotently under XDG state dir.
     assert (tmp_path / ".local" / "state" / "cctv-client" / "recordings").is_dir()

@@ -60,6 +60,10 @@ logger = logging.getLogger(__name__)
 # cross a chunk boundary unnecessarily.
 DEFAULT_RECORDING_DURATION_S = 3600
 
+# The panel has no login: it listens on loopback only and operators reach it
+# with ``ssh -L 8080:localhost:8080 <box>``.
+PANEL_PORT = 8080
+
 
 def authenticated_rtsp_url(url: str, environ: Mapping[str, str]) -> str:
     """Re-attach RTSP credentials to a platform-stored (credential-free) URL so
@@ -825,6 +829,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         if _is_platform_mode(os.environ)
         else None,
+        panel_port=PANEL_PORT,
     )
 
     def _refresh_camera_registry(response: HeartbeatResponse) -> None:
@@ -1039,13 +1044,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             ).start()
 
     logger.info(
-        "client-agent appliance starting on http://0.0.0.0:8080 "
+        "client-agent appliance starting on http://127.0.0.1:%d "
         "(recordings=%s, env_dir=%s, platform=%s)",
+        PANEL_PORT,
         built.recordings_root,
         args.env_dir,
         os.environ.get("PLATFORM_URL", "off"),
     )
-    serve(built.app, host="0.0.0.0", port=8080)
+    serve(built.app, host="127.0.0.1", port=PANEL_PORT)
 
 
 def _is_platform_mode(environ: Mapping[str, str]) -> bool:
