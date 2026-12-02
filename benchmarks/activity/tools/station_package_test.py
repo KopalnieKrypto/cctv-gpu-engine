@@ -275,3 +275,20 @@ def test_a_sample_image_outside_the_package_is_refused(tmp_path, where):
 
     with pytest.raises(SystemExit, match="outside the package"):
         train(tmp_path, package)
+
+
+def test_a_cannot_tell_answer_named_otherwise_trains_as_the_abstention(tmp_path):
+    # hala-prawe-skrzydlo-2/v1.0.0 (02.12.2026): zone-annotator's setup let the client name
+    # "nie da się stwierdzić" `inne`, and training refused the whole package.
+    def named_inne(doc):
+        for label in doc["vocabulary"]["labels"]:
+            if label["means_cannot_tell"]:
+                label["name"] = "inne"
+        for s in doc["samples"]:
+            if s["label"] == "nierozpoznane":
+                s["label"] = "inne"
+
+    card_path = train(tmp_path, a_package(tmp_path, named_inne), collapse=None)
+
+    vocab = json.loads(card_path.read_text(encoding="utf-8"))["vocabulary"]
+    assert vocab["delivered_classes"] == ["spawanie", "postoj", "nierozpoznane"]

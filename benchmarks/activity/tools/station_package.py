@@ -114,14 +114,27 @@ def read_package(package_dir: Path, zone: str | None = None) -> Package:
     """The windows, folds and geometry of one zone, or a refusal naming what is missing."""
     doc = json.loads((package_dir / EXPORT_NAME).read_text(encoding="utf-8"))
     labels = doc["vocabulary"]["labels"]
-    classes = [label["name"] for label in labels]
     cannot_tell = [label["name"] for label in labels if label["means_cannot_tell"]]
-    if cannot_tell != [NON_ACTIVITY]:
+    if len(cannot_tell) != 1:
         sys.exit(
             f"the package's cannot-tell answer is {cannot_tell or 'not marked'}, and the "
-            f"engine scores and delivers `{NON_ACTIVITY}` as the abstention: the card "
-            "would keep the wrong label out of the bucket."
+            f"engine needs exactly one, which it scores and delivers as `{NON_ACTIVITY}`."
         )
+    # zone-annotator's setup lets the client name it anything (`inne` on
+    # hala-prawe-skrzydlo-2, 02.12.2026); the engine knows the abstention by one name.
+    if cannot_tell[0] != NON_ACTIVITY:
+        if any(label["name"] == NON_ACTIVITY for label in labels):
+            sys.exit(
+                f"the package marks `{cannot_tell[0]}` as cannot-tell but also has an "
+                f"activity named `{NON_ACTIVITY}`, the engine's name for the abstention."
+            )
+        for label in labels:
+            if label["means_cannot_tell"]:
+                label["name"] = NON_ACTIVITY
+        for sample in doc["samples"]:
+            if sample["label"] == cannot_tell[0]:
+                sample["label"] = NON_ACTIVITY
+    classes = [label["name"] for label in labels]
     zone = _station_zone(doc, zone)
     clips = [c for c in doc["clips"] if any(z["name"] == zone for z in c["zones"])]
     zones = {c["id"]: next(z for z in c["zones"] if z["name"] == zone) for c in clips}
