@@ -130,8 +130,15 @@ trafiają do kodu, testów, dokumentacji, notatek ani czatu, a testy używają a
 Powód: 09.11.2026 hasło kamer jednej lokalizacji znalazło się w testach tego
 publicznego repo (od #67, zostaje w historii). Hasło wspólne dla kilku lokalizacji
 otwierałoby je wszystkie naraz, a `RTSP_DEFAULT_*` appliance podaje każdemu
-urządzeniu w LAN z otwartym portem 554, więc nie używaj hasła, które działa gdzie
-indziej (np. konta administratora klienta).
+urządzeniu w swojej podsieci /24, które odpowiada jak serwer RTSP albo ONVIF, więc
+nie używaj hasła, które działa gdzie indziej (np. konta administratora klienta).
+
+Hasło domyślne trafia tylko do kamer, które discovery znalazło w podsieci /24
+boxa (adres prywatny, ta sama sieć co trasa domyślna). Nie dostaje go host,
+który pojawia się tylko w URL-u ustawionym na platformie, ani odpowiedź
+WS-Discovery spoza tej podsieci. Kamera w innej podsieci albo za innym
+interfejsem potrzebuje pary per-IP (`RTSP_CAM_<ip>_USER/PASS`); ta trafia
+wyłącznie pod swój adres. URL-e wysyłane na platformę i logi nie zawierają haseł.
 
 ### Oznaczanie stref: `install-annotator.sh` (gpu-exchange#298, każdy layout)
 
@@ -504,7 +511,8 @@ Kamera odrzuca creds — sprawdź hierarchię:
 
 1. `RTSP_CAM_<sanitized_ip>_USER/PASS` w `cameras.env` (kropki w IP →
    podkreślenia, np. `192.168.50.2` → `RTSP_CAM_192_168_50_2_USER`).
-2. fallback: `RTSP_DEFAULT_USER/PASS`.
+2. fallback: `RTSP_DEFAULT_USER/PASS`, tylko dla kamer, które discovery
+   znalazło w podsieci /24 boxa (patrz „Hasła kamer”).
 
 `journalctl -u cctv-client | grep -i 401` pokaże, którą kamerę odrzuca.
 

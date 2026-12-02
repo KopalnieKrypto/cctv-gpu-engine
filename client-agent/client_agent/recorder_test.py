@@ -1022,3 +1022,36 @@ def test_concurrent_start_second_caller_gets_busy(tmp_path) -> None:  # noqa: AN
 
     # Tear down: stop the first recording so its daemon thread exits cleanly.
     bg.stop()
+
+
+def test_background_recorder_crash_log_carries_no_camera_password(tmp_path, caplog) -> None:
+    """Audit 2026-12, lead 14: the crash warning logged the first 64 characters
+    of the URL, which is where the injected user:password sits."""
+    import logging
+
+    from client_agent.recorder import BackgroundRecorder
+
+    class _Boom(Recorder):
+        def _run(  # type: ignore[override]
+            self, job_id: str, *, url: str, duration_s: int, camera_id: str | None
+        ) -> str:
+            raise OSError("ffmpeg not found")
+
+    bg = BackgroundRecorder(
+        _Boom(
+            runner=lambda *a, **kw: None,  # type: ignore[arg-type,return-value]
+            output_dir_factory=lambda _id: str(tmp_path / "buf" / _id),
+        )
+    )
+
+    with caplog.at_level(logging.WARNING, logger="client_agent.recorder"):
+        bg.start(
+            url="rtsp://admin:dummy-default@192.168.88.85:554/live",
+            duration_s=3600,
+            camera_id="cam-1",
+        )
+        assert bg._thread is not None
+        bg._thread.join(timeout=2.0)
+
+    assert "192.168.88.85" in caplog.text
+    assert "dummy-default" not in caplog.text

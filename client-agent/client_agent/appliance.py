@@ -22,7 +22,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +38,11 @@ from client_agent.build_info import build_payload
 from client_agent.discovery import (
     DiscoveredCamera,
     inject_credentials,
+    lan_camera_credentials,
+    on_camera_lan,
     resolve_camera_credentials,
+    scrub_url_credentials,
+    strip_credentials_from_url,
 )
 from client_agent.ffmpeg_trim import trim_and_concat
 from client_agent.platform import HeartbeatResponse, PlatformClient
@@ -65,11 +69,11 @@ DEFAULT_RECORDING_DURATION_S = 3600
 PANEL_PORT = 8080
 
 
-def authenticated_rtsp_url(url: str, environ: Mapping[str, str]) -> str:
+def authenticated_rtsp_url(url: str, environ: Mapping[str, str], cameras: Collection[str]) -> str:
     """Re-attach RTSP credentials to a platform-stored (credential-free) URL so
     the buffer recorder's ffmpeg can authenticate.
 
-    The platform strips userinfo from every stored ``rtsp_url`` (issue #22), so a
+    The box pushes every stream URL without userinfo (issue #22), so a
     recorder started straight off ``response.config.cameras`` gets ``401`` on any
     ONVIF-discovered camera — ``GetStreamUri`` returns a bare
     ``rtsp://host:port/path`` — whose creds live in ``cameras.env``. The recorder
@@ -77,11 +81,18 @@ def authenticated_rtsp_url(url: str, environ: Mapping[str, str]) -> str:
     from ``environ`` and inject them. No-op when the URL already carries userinfo
     or no creds are configured for the host, so it is safe to apply to every
     camera the platform hands back.
+
+    The tenant can set any URL on its camera, so the default pair goes only to
+    ``cameras``, the hosts discovery found on the box's LAN (audit 2026-12,
+    lead 10); a per-IP pair goes to its own IP.
     """
     parsed = urlparse(url)
-    if parsed.username or not parsed.hostname:
+    host = parsed.hostname
+    if parsed.username or not host:
         return url
-    return inject_credentials(url, resolve_camera_credentials(parsed.hostname, environ))
+    return inject_credentials(
+        url, resolve_camera_credentials(host, environ, default_ok=host in cameras)
+    )
 
 
 def _camera_to_push_dict(cam: DiscoveredCamera) -> dict[str, Any]:
@@ -96,9 +107,13 @@ def _camera_to_push_dict(cam: DiscoveredCamera) -> dict[str, Any]:
     as a free-form jsonb so the platform can persist them without a schema
     bump every time the discovery code learns a new field. Snapshot URL is
     included there too — the operator's preview lives in the same metadata
-    blob."""
+    blob.
+
+    Both URLs leave without userinfo: Stage-2 templates embed the camera
+    password and some firmwares return it in ONVIF URIs (audit 2026-12,
+    lead 13); the box re-attaches it when it opens the stream."""
     body: dict[str, Any] = {
-        "rtsp_url": cam.rtsp_url,
+        "rtsp_url": strip_credentials_from_url(cam.rtsp_url),
         "needs_manual_url": cam.needs_manual_url,
     }
     name = f"{cam.vendor} {cam.model}".strip()
@@ -110,7 +125,7 @@ def _camera_to_push_dict(cam: DiscoveredCamera) -> dict[str, Any]:
     if cam.model:
         model_info["model"] = cam.model
     if cam.snapshot_url:
-        model_info["snapshot_url"] = cam.snapshot_url
+        model_info["snapshot_url"] = strip_credentials_from_url(cam.snapshot_url)
     if cam.discovery_method:
         model_info["discovery_method"] = cam.discovery_method
     if cam.ip:
@@ -125,6 +140,7 @@ def _camera_to_push_dict(cam: DiscoveredCamera) -> dict[str, Any]:
 def build_camera_registry(
     response: HeartbeatResponse,
     environ: Mapping[str, str] | None = None,
+    cameras: Collection[str] = frozenset(),
 ) -> dict[str, CameraSnapshotSource]:
     """Project the heartbeat's camera config into the snapshot resolver
     registry (issue #44, refactored out of #41).
@@ -141,7 +157,7 @@ def build_camera_registry(
     stores stream urls credential-free (#22), so a bare ``rtsp://host/path``
     makes the snapshot poller's cv2/ffmpeg open 401 — leaving the /cameras
     preview a placeholder. HTTP snapshot urls are left untouched (their auth is
-    the vendor endpoint's concern)."""
+    the vendor endpoint's concern). ``cameras`` as in :func:`authenticated_rtsp_url`."""
     out: dict[str, CameraSnapshotSource] = {}
     for cam in response.config.get("cameras", []):
         cam_id = cam.get("id")
@@ -149,7 +165,7 @@ def build_camera_registry(
         if not cam_id or not rtsp_url:
             continue
         if environ is not None:
-            rtsp_url = authenticated_rtsp_url(rtsp_url, environ)
+            rtsp_url = authenticated_rtsp_url(rtsp_url, environ, cameras)
         model_info = cam.get("model_info") or {}
         out[cam_id] = CameraSnapshotSource(
             rtsp_url=rtsp_url,
@@ -238,7 +254,8 @@ def _describe_recorder_death(handle: Any) -> str:
     except Exception as exc:  # noqa: BLE001
         return f"cause unknown (status() raised: {exc})"
     state = getattr(snapshot, "state", "?")
-    message = (getattr(snapshot, "message", "") or "").strip()
+    # ffmpeg's stderr echoes the input URL with the password the box injected.
+    message = scrub_url_credentials(str(getattr(snapshot, "message", "") or "").strip())
     return f"state={state}: {message}" if message else f"state={state}"
 
 
@@ -346,8 +363,13 @@ def run_platform_session(
     version: str = "0.5.0",
     runtime_config: RuntimeConfig | None = None,
     buffer: RollingBuffer | None = None,
+    camera_hosts: set[str] | None = None,
 ) -> HeartbeatResponse:
     """One iteration of the platform-mode loop.
+
+    ``camera_hosts`` collects, for the life of the process (``main()`` owns
+    it), the LAN hosts discovery found: the only hosts a platform URL may
+    send the default camera password to.
 
     Order:
 
@@ -400,6 +422,9 @@ def run_platform_session(
             logger.info("runtime config applied from register: %s", applied)
 
     cameras = discover_fn()
+    if camera_hosts is None:
+        camera_hosts = set()
+    camera_hosts.update(c.ip for c in cameras if on_camera_lan(c.ip))
     if not cameras:
         # ONVIF empty (multicast dropped, no compliant firmware). Push a
         # synthetic entry from RTSP_DEFAULT_URL so the operator still has
@@ -486,7 +511,7 @@ def run_platform_session(
     def _spawn(cam: dict) -> Any:
         rec = recorder_factory()
         rec.start(
-            url=authenticated_rtsp_url(cam["rtsp_url"], environ),
+            url=authenticated_rtsp_url(cam["rtsp_url"], environ, camera_hosts),
             duration_s=int(cam.get("duration_s", DEFAULT_RECORDING_DURATION_S)),
             camera_id=cam["id"],
         )
@@ -820,6 +845,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     # state, owned here so it persists across every heartbeat tick and a
     # crash-looping camera actually backs off instead of respawning each 30s.
     recorder_supervision: dict[str, _RecorderBackoff] = {}
+    # LAN hosts discovery found, filled by run_platform_session; the default
+    # camera password goes to no other host a platform URL names.
+    camera_hosts: set[str] = set()
     built = build_app(
         os.environ,
         recordings_root=recordings_root,
@@ -837,7 +865,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         heartbeat config. ``clear() + update()`` (not assignment) so the
         resolver closure keeps pointing at the same dict instance."""
         platform_camera_registry.clear()
-        platform_camera_registry.update(build_camera_registry(response, os.environ))
+        platform_camera_registry.update(build_camera_registry(response, os.environ, camera_hosts))
 
     if _is_platform_mode(os.environ):
         # Run one platform session up-front so a bad token / unreachable
@@ -859,7 +887,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
 
         env_snapshot = dict(os.environ)
-        creds_resolver = lambda ip: resolve_camera_credentials(ip, env_snapshot)  # noqa: E731
+        creds_resolver = lan_camera_credentials(env_snapshot)
         # Stage 2.5 (issue #74): candidate RTSP paths for probing fingerprint
         # dead-ends. Seeded from RTSP_KNOWN_URLS (operator's confirmed cameras)
         # + RTSP_PROBE_PATHS + built-in defaults. Built once from the boot env
@@ -953,6 +981,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             environ=os.environ,
             runtime_config=runtime_config,
             buffer=telemetry_buffer,
+            camera_hosts=camera_hosts,
         )
         # Issue #41: seed the snapshot resolver registry from the boot
         # heartbeat config so a curl right after appliance start (before
@@ -985,6 +1014,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         environ=os.environ,
                         runtime_config=runtime_config,
                         buffer=telemetry_buffer,
+                        camera_hosts=camera_hosts,
                     )
                     # Keep the snapshot resolver registry in lockstep with
                     # the heartbeat config — a camera the operator just
