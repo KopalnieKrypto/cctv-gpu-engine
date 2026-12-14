@@ -156,8 +156,11 @@ paczka, instalator.
    ```
 
 3. Na boxie: `sudo client-appliance/install-annotator.sh $(id -un) ~/zone-annotator.tar <uuid appliance>`.
+   W układzie root (`install.sh`) agentem jest `cctv`, nie konto, na które się logujesz:
+   `sudo client-appliance/install-annotator.sh cctv ~/zone-annotator.tar <uuid appliance>`.
    UUID jest ten sam, co w panelu. Box sam go nigdzie nie zapisuje.
    Instalator przerywa bez zmian, gdy:
+   - podany użytkownik nie jest tym, jako który działa unit systemowy `cctv-client`;
    - nie ma wyjścia TCP na 7844;
    - nie ma `rsync` albo `git`;
    - root pod sudo nie widzi `uv` (secure_path zwykle nie ma `~/.local/bin`);
@@ -176,9 +179,11 @@ paczka, instalator.
    w `.gitattributes` dałby inne drzewo niż commit; 502b54b nie ma `.gitattributes`.
 
    W katalogu domowym agenta instalator działa jako agent (`runuser`), więc nie
-   idzie za dowiązaniami, które tam zostawiono. Paczkę czyta raz, jako agent, do
-   katalogu tymczasowego roota i dopiero tę kopię sprawdza i rozpakowuje, a smoke
-   paczki uruchamia jako agent. Paczka musi więc być czytelna dla agenta.
+   idzie za dowiązaniami, które tam zostawiono. Paczkę i token tunelu czyta raz, jako
+   użytkownik, który wywołał sudo, do katalogu tymczasowego roota i dopiero tę kopię
+   sprawdza i rozpakowuje, a smoke paczki uruchamia jako agent. W instalacji user-mode
+   to ten sam użytkownik co agent; w układzie root paczka i token leżą w katalogu
+   domowym operatora, bo na `cctv` nikt się nie loguje.
 
    Usługa działa na własnym koncie systemowym `zone-annotator`, nie na koncie agenta:
    inaczej przejęte narzędzie czytałoby `/proc` agenta (token appliance w środowisku)
@@ -411,6 +416,9 @@ systemctl --user enable cctv-client
 sudo loginctl enable-linger "$(id -un)"
 ```
 
+W układzie root (`install.sh`) agent jest unitem systemowym: audyt pyta wtedy
+menedżera systemowego, lingera nie wymaga, a naprawa to `sudo systemctl enable cctv-client`.
+
 **check 4 — kod na boxie nie zgadza się z checkoutem.** `git rev-parse HEAD`
 w checkoucie na boxie to sposób, w jaki wszyscy pytają „co tu jest wdrożone".
 Ta odpowiedź jest prawdziwa tylko wtedy, gdy ostatnią rzeczą, która dotykała
@@ -453,6 +461,10 @@ zielonych check 1-4.
 - 14: nazwa `cctv-vps` rozwiązuje się na adres z tego samego pliku. Instalator
   wpisuje ją do `/etc/hosts`, bo sieć klienta jej nie zna i rsync paczki
   kończył się na samej nazwie.
+
+W układzie root pliki agenta są w katalogu domowym `cctv` (`/opt/cctv-client`), więc
+checki 9, 12 i 13 czytają tamten katalog. Jego `.ssh` ma prawa 0700, dlatego 12 i 13
+dają WARN z poleceniem do ręcznego sprawdzenia przez sudo, a audyt kończy się kodem 2.
 
 Box bez zone-annotatora dostaje jedną linię SKIP i nie zmienia kodu wyjścia.
 Naprawa 7–10 i 12–14 to ponowny `install-annotator.sh`. Przy 11 trzeba otworzyć port

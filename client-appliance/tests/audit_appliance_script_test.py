@@ -73,6 +73,7 @@ def _blob(
     ssh_password: str = "no",
     ssh_unreadable: str = "",
     panel_listen: str = "127.0.0.1:8080",
+    layout: str = "user",
 ) -> str:
     return (
         f"PROC_COUNT={procs}\nACTIVE_STATE={active}\nSUB_STATE={sub}\n"
@@ -80,7 +81,7 @@ def _blob(
         f"INSTALL_COMMIT={install_commit}\nCHECKOUT_COMMIT={checkout_commit}\n"
         f"BUILD_MODIFIED={modified}\nUFW_ENABLED={ufw}\nSSHD_STATE={sshd}\n"
         f"SSH_PASSWORD_AUTH={ssh_password}\nSSH_UNREADABLE={ssh_unreadable}\n"
-        f"PANEL_LISTEN={panel_listen}"
+        f"LAYOUT={layout}\nPANEL_LISTEN={panel_listen}"
     )
 
 
@@ -210,6 +211,28 @@ def test_both_missing_reports_both_causes(tmp_path: Path) -> None:
     assert result.returncode == EXIT_FAIL
     assert "not enabled" in result.stdout
     assert "Linger=no" in result.stdout
+
+
+def test_root_layout_survives_reboot_enabled_without_linger(tmp_path: Path) -> None:
+    """install.sh makes a system unit, which boots with no linger at all. cameraboy3-5 failed
+    this check falsely from 2026-11-09: the probe asked only the user manager."""
+    result = _run(tmp_path, _blob(layout="root", linger="no"))
+    assert result.returncode == EXIT_PASS, result.stdout
+    assert "system unit enabled" in result.stdout
+
+
+def test_root_layout_disabled_unit_fails_and_names_the_system_fix(tmp_path: Path) -> None:
+    result = _run(tmp_path, _blob(layout="root", enabled="disabled", linger="no"))
+    assert result.returncode == EXIT_FAIL
+    line = next(ln for ln in result.stdout.splitlines() if "check 3:" in ln)
+    assert "sudo systemctl enable cctv-client" in line
+    assert "--user" not in line and "linger" not in line.lower()
+
+
+def test_root_layout_restart_loop_points_at_the_system_journal(tmp_path: Path) -> None:
+    result = _run(tmp_path, _blob(layout="root", active="activating", sub="auto-restart"))
+    line = next(ln for ln in result.stdout.splitlines() if "check 2:" in ln)
+    assert "journalctl -u cctv-client" in line
 
 
 def test_reboot_survival_failure_is_independent_of_running_state(tmp_path: Path) -> None:

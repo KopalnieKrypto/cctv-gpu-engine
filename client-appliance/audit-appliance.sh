@@ -132,10 +132,21 @@ unit="$1"
 ufw_conf="$2"
 sshd_main="$3"
 printf 'PROC_COUNT=%s\n' "$(pgrep -fc 'client_agent[.]appliance' 2>/dev/null || echo 0)"
-printf 'ACTIVE_STATE=%s\n' "$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)"
-printf 'SUB_STATE=%s\n' "$(systemctl --user show "$unit" -p SubState --value 2>/dev/null)"
-printf 'N_RESTARTS=%s\n' "$(systemctl --user show "$unit" -p NRestarts --value 2>/dev/null)"
-printf 'UNIT_ENABLED=%s\n' "$(systemctl --user is-enabled "$unit" 2>/dev/null)"
+# Two layouts. install-user.sh: a user unit of the account we log in as. install.sh: a system
+# unit under an account of its own (cctv), so its state is the system manager's and what the
+# agent keeps at home is in that account's home, not in ours.
+sc="systemctl --user"; layout=user; agent="$(id -un)"; agent_home="$HOME"
+if [ "$($sc show "$unit" -p LoadState --value 2>/dev/null)" != loaded ] &&
+    [ "$(systemctl show "$unit" -p LoadState --value 2>/dev/null)" = loaded ]; then
+    sc=systemctl; layout=root
+    agent="$(systemctl show "$unit" -p User --value 2>/dev/null)"; agent="${agent:-root}"
+    agent_home="$(getent passwd "$agent" | cut -d: -f6)"
+fi
+printf 'LAYOUT=%s\nAGENT=%s\n' "$layout" "$agent"
+printf 'ACTIVE_STATE=%s\n' "$($sc show "$unit" -p ActiveState --value 2>/dev/null)"
+printf 'SUB_STATE=%s\n' "$($sc show "$unit" -p SubState --value 2>/dev/null)"
+printf 'N_RESTARTS=%s\n' "$($sc show "$unit" -p NRestarts --value 2>/dev/null)"
+printf 'UNIT_ENABLED=%s\n' "$($sc is-enabled "$unit" 2>/dev/null)"
 printf 'LINGER=%s\n' "$(loginctl show-user "$(id -un)" --property=Linger --value 2>/dev/null)"
 
 # Both layouts: user-mode ($HOME) and root (/opt). First match wins; a box
@@ -277,8 +288,8 @@ systemctl show zone-annotator.service -p IPAddressDeny -p IPAddressAllow -p NoNe
     -p ProtectSystem -p InaccessiblePaths -p User -p Group -p ProtectHome -p ProtectProc \
     2>/dev/null | sed 's/^/ZA_/'
 # The directories it shares with the agent through their group (install-annotator.sh).
-printf 'ZA_PROJECTS=%s\n' "$(stat -c '%G %a' "$HOME/.local/state/zone-annotator/projects" 2>/dev/null)"
-printf 'ZA_WINDOWS=%s\n' "$(stat -c '%G %a' "$HOME/.local/state/zone-annotator/windows" 2>/dev/null)"
+printf 'ZA_PROJECTS=%s\n' "$(stat -c '%G %a' "$agent_home/.local/state/zone-annotator/projects" 2>/dev/null)"
+printf 'ZA_WINDOWS=%s\n' "$(stat -c '%G %a' "$agent_home/.local/state/zone-annotator/windows" 2>/dev/null)"
 printf 'ZT_ACTIVE=%s\n' "$(systemctl show zone-annotator-tunnel.service -p ActiveState --value 2>/dev/null)"
 printf 'ZT_TOKEN_MODE=%s\n' "$(stat -c %a "${ZA_TOKEN:-/etc/zone-annotator/tunnel.token}" 2>/dev/null)"
 printf 'ZT_TOKEN_OWNER=%s\n' "$(stat -c %U "${ZA_TOKEN:-/etc/zone-annotator/tunnel.token}" 2>/dev/null)"
@@ -287,11 +298,16 @@ if timeout 5 bash -c "exec 3<>/dev/tcp/${EGRESS_HOST:-region1.v2.argotunnel.com}
 else
     echo EGRESS_7844=fail
 fi
-printf 'ZA_DROP_KEY_MODE=%s\n' "$(stat -c %a "$HOME/.ssh/annotation-drop" 2>/dev/null)"
-# Hashed without carriage returns, as the repo copy is: a Windows checkout has them.
-za_hosts="$HOME/.ssh/annotation-drop.known_hosts"
-if [ -f "$za_hosts" ]; then
-    printf 'ZA_DROP_HOSTS=%s\n' "$(tr -d '\r' <"$za_hosts" | sha256sum | cut -d' ' -f1)"
+# In the root layout ~/.ssh is the agent's and 0700: what it holds cannot be told from here.
+if [ -d "$agent_home/.ssh" ] && [ ! -x "$agent_home/.ssh" ]; then
+    printf 'ZA_DROP_KEY_MODE=unreadable\nZA_DROP_HOSTS=unreadable\n'
+else
+    printf 'ZA_DROP_KEY_MODE=%s\n' "$(stat -c %a "$agent_home/.ssh/annotation-drop" 2>/dev/null)"
+    # Hashed without carriage returns, as the repo copy is: a Windows checkout has them.
+    za_hosts="$agent_home/.ssh/annotation-drop.known_hosts"
+    if [ -f "$za_hosts" ]; then
+        printf 'ZA_DROP_HOSTS=%s\n' "$(tr -d '\r' <"$za_hosts" | sha256sum | cut -d' ' -f1)"
+    fi
 fi
 printf 'ZA_DROP_ADDR=%s\n' "$(getent hosts cctv-vps 2>/dev/null | awk '{print $1; exit}')"
 REMOTE
@@ -331,11 +347,11 @@ check_2() {
     restarts=0
   fi
   if [[ "$sub" == "auto-restart" ]]; then
-    fail "$host" 2 "unit in restart loop (ActiveState=$active SubState=auto-restart, NRestarts=$restarts) - is-active reports '$active', never 'failed', so this passes a naive health check. Check: journalctl --user -u ${UNIT} -n 30"
+    fail "$host" 2 "unit in restart loop (ActiveState=$active SubState=auto-restart, NRestarts=$restarts) - is-active reports '$active', never 'failed', so this passes a naive health check. Check: ${JOURNAL} -n 30"
     return
   fi
   if [[ "$restarts" -ge "$RESTART_LOOP_THRESHOLD" ]]; then
-    fail "$host" 2 "unit restarted $restarts times (threshold $RESTART_LOOP_THRESHOLD) - crash-looping. Check: journalctl --user -u ${UNIT} -n 30"
+    fail "$host" 2 "unit restarted $restarts times (threshold $RESTART_LOOP_THRESHOLD) - crash-looping. Check: ${JOURNAL} -n 30"
     return
   fi
   if [[ "$active" != "active" ]]; then
@@ -366,6 +382,15 @@ check_3() {
   local host="$1" enabled="$2" linger="$3"
   if [[ -z "$enabled" && -z "$linger" ]]; then
     warn "$host" 3 "could not read enablement/linger (host unreachable?)"
+    return
+  fi
+  # A system unit (install.sh) starts at boot on its own: no user manager, so no linger.
+  if [[ "$LAYOUT" == "root" ]]; then
+    if [[ "$enabled" == "enabled" ]]; then
+      pass "$host" 3 "survives reboot (system unit enabled)"
+    else
+      fail "$host" 3 "will NOT survive reboot: the system unit is '${enabled:-unknown}', not enabled. Fix: sudo systemctl enable ${UNIT}"
+    fi
     return
   fi
   local problems=()
@@ -462,7 +487,9 @@ check_6() {
   fail "$host" 6 "SSH accepts passwords (PasswordAuthentication ${pa:-not set, sshd default yes}). Fix: sudo client-appliance/harden-appliance.sh \$(id -un)"
 }
 
-FIX_ANNOTATOR="sudo client-appliance/install-annotator.sh \$(id -un) zone-annotator.tar <appliance uuid>"
+# Per host: the agent is the account we log in as (user-mode) or the system unit's own (root layout).
+FIX_ANNOTATOR=""
+JOURNAL=""
 
 # check 7 - the installed zone-annotator is the pinned commit.
 check_7() {
@@ -572,6 +599,10 @@ check_11() {
 # check 12 - the key annotation packages leave with, readable by the agent user alone.
 check_12() {
   local host="$1" mode="$2"
+  if [[ "$mode" == "unreadable" ]]; then
+    warn "$host" 12 "shipping key not readable from this account: ~${AGENT}/.ssh is the agent's and 0700. Check: sudo stat -c %a ~${AGENT}/.ssh/annotation-drop (600)"
+    return
+  fi
   if [[ -z "$mode" ]]; then
     fail "$host" 12 "shipping key ~/.ssh/annotation-drop missing - packages cannot reach cctv-vps. Fix: $FIX_ANNOTATOR, then register the key it prints"
     return
@@ -586,6 +617,10 @@ check_12() {
 # check 13 - shipping trusts only cctv-vps's host key from the repo (StrictHostKeyChecking=yes).
 check_13() {
   local host="$1" got="$2" want="$3"
+  if [[ "$got" == "unreadable" ]]; then
+    warn "$host" 13 "pinned host key not readable from this account: ~${AGENT}/.ssh is the agent's and 0700. Check: sudo cmp ~${AGENT}/.ssh/annotation-drop.known_hosts client-appliance/annotation-drop.known_hosts"
+    return
+  fi
   if [[ -z "$got" ]]; then
     fail "$host" 13 "~/.ssh/annotation-drop.known_hosts missing - packages cannot reach cctv-vps. Fix: $FIX_ANNOTATOR"
     return
@@ -631,6 +666,7 @@ check_15() {
 
 for host in "${HOSTS_ARG[@]}"; do
   PROC_COUNT=""; ACTIVE_STATE=""; SUB_STATE=""; N_RESTARTS=""; UNIT_ENABLED=""; LINGER=""
+  LAYOUT=""; AGENT=""
   ZA_COMMIT=""; ZA_TREE=""; ZA_LOAD=""; ZA_ACTIVE=""; ZA_LISTEN=""; ZA_IPAddressDeny=""; ZA_IPAddressAllow=""
   ZA_NoNewPrivileges=""; ZA_ProtectSystem=""; ZA_InaccessiblePaths=""; ZA_User=""; ZA_Group=""
   ZA_ProtectHome=""; ZA_ProtectProc=""; ZA_PROJECTS=""; ZA_WINDOWS=""
@@ -646,6 +682,8 @@ for host in "${HOSTS_ARG[@]}"; do
       N_RESTARTS) N_RESTARTS="$value" ;;
       UNIT_ENABLED) UNIT_ENABLED="$value" ;;
       LINGER) LINGER="$value" ;;
+      LAYOUT) LAYOUT="$value" ;;
+      AGENT) AGENT="$value" ;;
       INSTALL_COMMIT) INSTALL_COMMIT="$value" ;;
       CHECKOUT_COMMIT) CHECKOUT_COMMIT="$value" ;;
       BUILD_MODIFIED) BUILD_MODIFIED="$value" ;;
@@ -679,6 +717,14 @@ for host in "${HOSTS_ARG[@]}"; do
       ZA_DROP_ADDR) ZA_DROP_ADDR="$value" ;;
     esac
   done < <(probe "$host")
+
+  if [[ "$LAYOUT" == "root" ]]; then
+    JOURNAL="journalctl -u ${UNIT}"
+    FIX_ANNOTATOR="sudo client-appliance/install-annotator.sh ${AGENT:-cctv} zone-annotator.tar <appliance uuid>"
+  else
+    JOURNAL="journalctl --user -u ${UNIT}"
+    FIX_ANNOTATOR="sudo client-appliance/install-annotator.sh \$(id -un) zone-annotator.tar <appliance uuid>"
+  fi
 
   [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "1" ]] && check_1 "$host" "$PROC_COUNT"
   [[ -z "$ONLY_CHECK" || "$ONLY_CHECK" == "2" ]] && check_2 "$host" "$ACTIVE_STATE" "$SUB_STATE" "$N_RESTARTS"
