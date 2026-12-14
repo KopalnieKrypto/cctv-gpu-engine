@@ -188,8 +188,33 @@ def _release_like_the_installers(release: Path) -> str:
     return tree.stdout.strip()
 
 
-def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
-    """Runs the probe itself, so a quoting slip in the new lines fails here and not on a box."""
+def test_in_the_root_layout_the_agents_ssh_is_out_of_reach_and_warns_instead_of_guessing(
+    tmp_path: Path,
+) -> None:
+    """The agent is cctv there and its ~/.ssh is 0700: the auditor's own home says nothing."""
+    blob = _blob(
+        LAYOUT="root", AGENT="cctv", ZA_DROP_KEY_MODE="unreadable", ZA_DROP_HOSTS="unreadable"
+    )
+    result = _audit(tmp_path, blob)
+
+    assert result.returncode == 2, result.stdout
+    for check in (12, 13):
+        line = _line(result.stdout, check)
+        assert line.startswith("WARN") and "sudo" in line and "~cctv/.ssh" in line, result.stdout
+
+
+def test_in_the_root_layout_the_fix_names_the_agents_account(tmp_path: Path) -> None:
+    result = _audit(tmp_path, _blob(LAYOUT="root", AGENT="cctv", ZA_ACTIVE="failed", ZA_LISTEN=""))
+
+    assert "install-annotator.sh cctv " in _line(result.stdout, 8), result.stdout
+
+
+@pytest.mark.parametrize("layout", ["user", "root"])
+def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path, layout: str) -> None:
+    """Runs the probe itself, so a quoting slip in the new lines fails here and not on a box.
+
+    In the root layout the agent is a system unit under an account of its own: its state is the
+    system manager's and its files are in that account's home, not in the auditor's."""
     stub = tmp_path / "bin"
     stub.mkdir()
     prefix = tmp_path / "opt" / "zone-annotator"
@@ -201,7 +226,9 @@ def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
     token.parent.mkdir(parents=True)
     token.write_text("t")
     token.chmod(0o600)
-    home = tmp_path / "home"
+    auditor_home = tmp_path / "home"
+    auditor_home.mkdir()
+    home = auditor_home if layout == "user" else tmp_path / "agent"
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh" / "annotation-drop").write_text("k")
     (home / ".ssh" / "annotation-drop").chmod(0o600)
@@ -218,7 +245,17 @@ def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
     (stub / "systemctl").write_text(
         "#!/usr/bin/env bash\n"
         'case "$*" in\n'
-        "  *zone-annotator-tunnel*ActiveState*) echo active ;;\n"
+        + (
+            # No user unit; the system one runs as the account getent maps to the agent's home.
+            "  *--user*LoadState*|*--user*is-enabled*) echo not-found ;;\n"
+            "  *--user*ActiveState*) echo inactive ;;\n"
+            "  *--user*) ;;\n"
+            "  *cctv-client*LoadState*) echo loaded ;;\n"
+            "  *cctv-client*User*) echo agent ;;\n"
+            if layout == "root"
+            else ""
+        )
+        + "  *zone-annotator-tunnel*ActiveState*) echo active ;;\n"
         "  *zone-annotator.service*LoadState*) echo loaded ;;\n"
         "  *zone-annotator.service*ActiveState*) echo active ;;\n"
         f"  *zone-annotator.service*IPAddressDeny*) cat <<'P'\n{props}\nP\n ;;\n"
@@ -230,14 +267,21 @@ def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
     )
     (stub / "ss").write_text("#!/usr/bin/env bash\necho 'LISTEN 0 128 127.0.0.1:8713 0.0.0.0:*'\n")
     (stub / "pgrep").write_text("#!/usr/bin/env bash\necho 1\n")
-    (stub / "loginctl").write_text("#!/usr/bin/env bash\necho yes\n")
+    (stub / "loginctl").write_text(
+        f"#!/usr/bin/env bash\necho {'yes' if layout == 'user' else 'no'}\n"
+    )
+    (stub / "getent").write_text(
+        "#!/usr/bin/env bash\n"
+        f'[[ "$*" == "passwd agent" ]] && echo "agent:x:999:999::{home}:/bin/false" && exit\n'
+        'exec /usr/bin/getent "$@"\n'
+    )
     for f in stub.iterdir():
         f.chmod(0o755)
     with socket.create_server(("127.0.0.1", 0)) as edge:
         ssh = tmp_path / "fake-ssh"
         ssh.write_text(
             f'#!/usr/bin/env bash\ncmd="${{@: -1}}"\nexport PATH="{stub}:$PATH"\n'
-            f'export ZA_PREFIX="{prefix}" ZA_TOKEN="{token}" HOME="{home}"\n'
+            f'export ZA_PREFIX="{prefix}" ZA_TOKEN="{token}" HOME="{auditor_home}"\n'
             f"export EGRESS_HOST=127.0.0.1 EGRESS_PORT={edge.getsockname()[1]}\n"
             'eval "$cmd"\n'
         )
@@ -247,7 +291,7 @@ def test_the_real_probe_reads_a_stubbed_annotation_box(tmp_path: Path) -> None:
         me = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
         result = _audit(tmp_path, "", ssh=ssh, tree=tree, TOKEN_OWNER=me, ANNOTATOR_GROUP=group)
 
-    for check in range(7, 14):
+    for check in (2, 3, *range(7, 14)):
         assert _line(result.stdout, check).startswith("PASS"), result.stdout + result.stderr
 
 

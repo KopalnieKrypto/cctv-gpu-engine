@@ -53,6 +53,12 @@ if [[ -z "$DESTDIR" && $EUID -ne 0 ]]; then
     die "must run as root (sudo)"
 fi
 
+# install.sh runs the agent as a system unit under an account of its own (cctv). `$(id -un)` is
+# the operator there, and the windows and the shipping key would go to a home the agent never reads.
+UNIT_USER="$(sed -n 's/^User=//p' "$DESTDIR/etc/systemd/system/cctv-client.service" 2>/dev/null | head -n1 || true)"
+[[ -z "$UNIT_USER" || "$UNIT_USER" == "$AGENT" ]] ||
+    die "the agent on this box runs as $UNIT_USER, not $AGENT: sudo $0 $UNIT_USER <zone-annotator.tar> <appliance uuid>"
+
 # cloudflared reaches the edge on 7844 and nothing else will do, so check before touching the box.
 # TCP only: a UDP probe cannot tell a drop from silence, and cloudflared falls back to TCP on its own.
 EGRESS_HOST="${EGRESS_HOST:-region1.v2.argotunnel.com}"
@@ -73,6 +79,12 @@ command -v "$GIT" >/dev/null || die "git not installed: sudo apt-get install git
 # The agent owns its home and may leave links in it, so root changes nothing there itself: as
 # root, ssh-keygen or chown would follow a link anywhere.
 as_agent() { "$RUNUSER" -u "$AGENT" -- "$@"; }
+# Whoever called sudo: the account the package was copied into and the tunnel script logged in
+# as. The agent itself in a user-mode install; in the root layout the agent has no login, so
+# both are in the operator's home (OPERATOR_HOME stands in for it in the tests).
+OPERATOR="${SUDO_USER:-$AGENT}"
+[[ "$OPERATOR" != root ]] || OPERATOR="$AGENT"
+as_operator() { "$RUNUSER" -u "$OPERATOR" -- "$@"; }
 
 # Line 1 the commit, line 2 its tree: `git rev-parse <commit> <commit>^{tree}`.
 PIN="${ZONE_ANNOTATOR_PIN:-$(sed -n 1p "$SCRIPT_DIR/zone-annotator.pin" | tr -d '[:space:]')}"
@@ -81,15 +93,15 @@ PIN_TREE="${ZONE_ANNOTATOR_TREE:-$(sed -n 2p "$SCRIPT_DIR/zone-annotator.pin" | 
 PREFIX="$DESTDIR/opt/zone-annotator"
 RELEASE="$PREFIX/releases/$PIN"
 
-# The package usually sits in the agent's home, where the agent can swap it between a check
-# and the unpacking. So it is read once, as the agent, into a directory only root can write,
-# and that copy is what is checked and unpacked.
+# The package sits in the home of whoever copied it over, who can swap it between a check and
+# the unpacking. So it is read once, as that user, into a directory only root can write, and
+# that copy is what is checked and unpacked.
 WORK="$(mktemp -d)"
 SMOKE=""
 cleanup() { rm -rf "$WORK"; [[ -z "$SMOKE" ]] || as_agent rm -rf "$SMOKE"; }
 trap cleanup EXIT
 TAR="$WORK/zone-annotator.tar"
-as_agent cat "$PACKAGE" >"$TAR" || die "$AGENT cannot read $PACKAGE: copy the package into its home"
+as_operator cat "$PACKAGE" >"$TAR" || die "$OPERATOR cannot read $PACKAGE: copy the package into its home"
 
 # The commit git wrote into the archive itself; a file name can be renamed, this cannot.
 PACKAGE_COMMIT="$("$GIT" get-tar-commit-id <"$TAR" || true)"
@@ -241,17 +253,23 @@ else
     rm -f "$DEB"
 fi
 
-# The tunnel script in gpu-exchange stages the connector token over ssh in the agent's config,
-# which zone-annotator cannot read; from here only root and the tunnel's credential can.
+# The tunnel script in gpu-exchange stages the connector token over ssh in the home of the
+# account it logs in as, which zone-annotator cannot read; from here only root and the tunnel's
+# credential can.
 TOKEN="$DESTDIR/etc/zone-annotator/tunnel.token"
-STAGED="$AGENT_HOME/.config/cctv-client/zone-annotator-tunnel.token"
+if [[ "$OPERATOR" == "$AGENT" ]]; then
+    OPERATOR_HOME="$AGENT_HOME"
+else
+    OPERATOR_HOME="${OPERATOR_HOME:-$(getent passwd "$OPERATOR" | cut -d: -f6)}"
+fi
+STAGED="$OPERATOR_HOME/.config/cctv-client/zone-annotator-tunnel.token"
 TUNNEL_CHANGED=0
 if [[ -f "$STAGED" ]]; then
     log "installing the tunnel token"
     # 0755, not 0700: the audit stats the token as the unprivileged user; the file stays 0600.
     install -d -m 0755 "$(dirname "$TOKEN")"
-    as_agent cat "$STAGED" | install -m 0600 /dev/stdin "$TOKEN"
-    as_agent rm -f "$STAGED"
+    as_operator cat "$STAGED" | install -m 0600 /dev/stdin "$TOKEN"
+    as_operator rm -f "$STAGED"
     TUNNEL_CHANGED=1
 elif [[ -f "$TOKEN" ]]; then
     chmod 0755 "$(dirname "$TOKEN")"

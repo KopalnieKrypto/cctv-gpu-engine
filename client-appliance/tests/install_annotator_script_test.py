@@ -435,6 +435,53 @@ def test_moves_the_staged_tunnel_token_out_of_reach_and_never_prints_it(
         assert TOKEN not in text
 
 
+def test_in_the_root_layout_the_package_and_the_token_come_from_whoever_ran_sudo(
+    tmp_path: Path, tunnel_port: int
+) -> None:
+    """install.sh runs the agent as cctv, an account nobody logs in as: the operator copies the
+    package into their own home and the tunnel script stages the token there (cameraboy3,
+    2026-12-14: the installer looked for both in cctv's home)."""
+    tar, commit = _package(tmp_path)
+    operator_home = tmp_path / "operator"
+    staged = operator_home / ".config" / "cctv-client" / "zone-annotator-tunnel.token"
+    staged.parent.mkdir(parents=True)
+    staged.write_text(TOKEN)
+
+    result = _run(
+        tmp_path,
+        tar,
+        commit,
+        egress_port=tunnel_port,
+        SUDO_USER="operator",
+        OPERATOR_HOME=str(operator_home),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "root" / "etc" / "zone-annotator" / "tunnel.token").read_text() == TOKEN
+    assert not staged.exists()
+    calls = (tmp_path / "runuser.log").read_text().splitlines()
+    for step in (f"cat {tar}", f"cat {staged}", f"rm -f {staged}"):
+        assert f"-u operator -- {step}" in calls, calls
+    assert TOKEN not in result.stdout + result.stderr
+
+
+def test_refuses_an_agent_user_the_system_unit_does_not_run_as(
+    tmp_path: Path, tunnel_port: int
+) -> None:
+    """``$(id -un)`` names the operator on a root-layout box; the windows and the shipping key
+    would land in a home the agent never reads."""
+    tar, commit = _package(tmp_path)
+    unit = tmp_path / "root" / "etc" / "systemd" / "system" / "cctv-client.service"
+    unit.parent.mkdir(parents=True)
+    unit.write_text("[Service]\nUser=cctv\nGroup=cctv\n")
+
+    result = _run(tmp_path, tar, commit, egress_port=tunnel_port)
+
+    assert result.returncode != 0
+    assert "runs as cctv" in result.stderr
+    assert not (tmp_path / "root" / "opt").exists()
+
+
 def test_a_rerun_repairs_the_token_mode_and_leaves_it_auditable(
     tmp_path: Path, tunnel_port: int
 ) -> None:
