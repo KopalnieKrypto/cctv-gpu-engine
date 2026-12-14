@@ -425,8 +425,11 @@ def test_moves_the_staged_tunnel_token_out_of_reach_and_never_prints_it(
     assert directive_values(unit, "Service", "LoadCredential") == [
         "tunnel-token:/etc/zone-annotator/tunnel.token"
     ]
+    # http2: cameraboy3's network dropped UDP 7844 (2026-12-14) and cloudflared's own fallback
+    # from QUIC takes longer than the start timeout, so the unit restarted forever.
     assert directive_values(unit, "Service", "ExecStart") == [
-        "/usr/bin/cloudflared tunnel --no-autoupdate run --token-file %d/tunnel-token"
+        "/usr/bin/cloudflared tunnel --no-autoupdate --protocol http2 run"
+        " --token-file %d/tunnel-token"
     ]
     assert directive_values(unit, "Service", "DynamicUser") == ["yes"]
     calls = (tmp_path / "systemctl.log").read_text()

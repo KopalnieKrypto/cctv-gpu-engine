@@ -9,7 +9,10 @@ Wants=network-online.target
 Type=notify
 DynamicUser=yes
 LoadCredential=tunnel-token:/etc/zone-annotator/tunnel.token
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate run --token-file %d/tunnel-token
+# http2 is TCP 7844, the port the installer and check 11 of the audit probe. Left to itself
+# cloudflared tries QUIC (UDP) first and falls back only after its retries, later than the start
+# timeout of a notify unit: on a network that drops UDP 7844 the service never came up.
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --protocol http2 run --token-file %d/tunnel-token
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
